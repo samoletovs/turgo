@@ -11,7 +11,7 @@ import { calculateDealScore, monitorForMatches } from '@/server/services/agent-b
 // ─── Reset mocks ────────────────────────────────────────────
 beforeEach(() => {
   vi.clearAllMocks();
-  mockSearchPublicListings.mockResolvedValue({ listings: [], page: 1, totalPages: 0 });
+  mockSearchPublicListings.mockResolvedValue({ listings: [], page: 1, total: 0, totalPages: 0 });
 });
 
 // ──────────────────────────────────────────────
@@ -260,7 +260,12 @@ describe('monitorForMatches', () => {
       user: { _count: { reviewsReceived: 2 } },
     };
 
-    mockSearchPublicListings.mockResolvedValue({ listings: [fakeListing], page: 1, totalPages: 1 });
+    mockSearchPublicListings.mockResolvedValue({
+      listings: [fakeListing],
+      page: 1,
+      total: 1,
+      totalPages: 1,
+    });
     // Mock the inner calculateDealScore calls
     mockDb.listing.findUnique.mockResolvedValue(fakeListing);
     mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
@@ -326,6 +331,7 @@ describe('monitorForMatches', () => {
     mockSearchPublicListings.mockResolvedValue({
       listings: [poorListing],
       page: 1,
+      total: 1,
       totalPages: 1,
     });
     mockDb.listing.findUnique.mockResolvedValue(poorListing);
@@ -369,11 +375,13 @@ describe('monitorForMatches', () => {
       .mockResolvedValueOnce({
         listings: matches.map(({ listingId }) => ({ id: listingId, price: 100 })),
         page: 1,
+        total: 101,
         totalPages: 2,
       })
       .mockResolvedValueOnce({
         listings: [{ id: 'listing-over-budget', price: 501 }, goodListing],
         page: 2,
+        total: 101,
         totalPages: 2,
       });
     mockDb.listing.findUnique.mockResolvedValue(goodListing);
@@ -416,7 +424,7 @@ describe('monitorForMatches', () => {
       matches: [],
     });
 
-    const candidates = Array.from({ length: 20 }, (_, index) => ({
+    const candidates = Array.from({ length: 100 }, (_, index) => ({
       id: `page-one-${index}`,
       title: 'Good Deal',
       price: 100,
@@ -432,10 +440,11 @@ describe('monitorForMatches', () => {
       user: { _count: { reviewsReceived: 5 } },
     }));
     mockSearchPublicListings
-      .mockResolvedValueOnce({ listings: candidates, page: 1, totalPages: 2 })
+      .mockResolvedValueOnce({ listings: candidates, page: 1, total: 101, totalPages: 2 })
       .mockResolvedValueOnce({
         listings: [{ ...candidates[0], id: 'page-two-candidate' }],
         page: 2,
+        total: 101,
         totalPages: 2,
       });
     mockDb.listing.findUnique.mockImplementation(async ({ where }) => ({
@@ -468,7 +477,10 @@ describe('monitorForMatches', () => {
     );
   });
 
-  it('stops paging when search pagination metadata is invalid', async () => {
+  it.each([
+    { total: 1, totalPages: Number.POSITIVE_INFINITY },
+    { total: 100, totalPages: Number.MAX_SAFE_INTEGER },
+  ])('stops paging when search pagination metadata is invalid: $totalPages', async (pagination) => {
     mockDb.buyingAgent.findUnique.mockResolvedValue({
       id: 'ba-invalid-pages',
       status: 'ACTIVE',
@@ -480,7 +492,7 @@ describe('monitorForMatches', () => {
     mockSearchPublicListings.mockResolvedValue({
       listings: [],
       page: 1,
-      totalPages: Number.POSITIVE_INFINITY,
+      ...pagination,
     });
 
     await expect(monitorForMatches('ba-invalid-pages')).resolves.toBe(0);
@@ -529,7 +541,12 @@ describe('monitorForMatches', () => {
       user: { _count: { reviewsReceived: 5 } },
     };
 
-    mockSearchPublicListings.mockResolvedValue({ listings: [goodListing], page: 1, totalPages: 1 });
+    mockSearchPublicListings.mockResolvedValue({
+      listings: [goodListing],
+      page: 1,
+      total: 1,
+      totalPages: 1,
+    });
     mockDb.listing.findUnique.mockResolvedValue(goodListing);
     mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
     mockDb.agentMatch.create.mockResolvedValue({});

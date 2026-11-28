@@ -128,10 +128,11 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
   const existingMatchIds = agent.matches.map((m) => m.listingId);
   const locationId = typeof criteria.locationId === 'string' ? criteria.locationId : undefined;
 
+  const searchPageSize = 100;
   const searchCriteria: SearchListingsParams = {
     query: typeof criteria.keywords === 'string' ? criteria.keywords : '',
     maxPrice: agent.maxBudget,
-    limit: 100,
+    limit: searchPageSize,
   };
 
   if (typeof criteria.categoryId === 'string' && criteria.categoryId) {
@@ -164,9 +165,16 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
       searchResults.push(listing);
       seenListingIds.add(listing.id);
     }
+    const expectedTotalPages =
+      Number.isSafeInteger(result.total) && result.total >= 0
+        ? Math.ceil(result.total / searchPageSize)
+        : Number.NaN;
     if (
       result.page !== page ||
+      !Number.isSafeInteger(result.total) ||
+      result.total < 0 ||
       !Number.isSafeInteger(result.totalPages) ||
+      result.totalPages !== expectedTotalPages ||
       result.totalPages < page
     ) {
       break;
