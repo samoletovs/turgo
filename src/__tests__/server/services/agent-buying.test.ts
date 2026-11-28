@@ -406,6 +406,68 @@ describe('monitorForMatches', () => {
     );
   });
 
+  it('visits every search page before applying the 20-candidate cap', async () => {
+    mockDb.buyingAgent.findUnique.mockResolvedValue({
+      id: 'ba-page-cap',
+      status: 'ACTIVE',
+      searchCriteria: {},
+      maxBudget: 500,
+      targetPrice: 300,
+      matches: [],
+    });
+
+    const candidates = Array.from({ length: 20 }, (_, index) => ({
+      id: `page-one-${index}`,
+      title: 'Good Deal',
+      price: 100,
+      categoryId: 'cat-1',
+      condition: 'USED',
+      description:
+        'A detailed listing description well over one hundred characters for a candidate match.',
+      negotiable: true,
+      managedByAgent: true,
+      locationId: 'loc-1',
+      createdAt: new Date(Date.now() - 15 * 24 * 60 * 60 * 1000),
+      images: [{ id: `img-${index}` }],
+      user: { _count: { reviewsReceived: 5 } },
+    }));
+    mockSearchPublicListings
+      .mockResolvedValueOnce({ listings: candidates, page: 1, totalPages: 2 })
+      .mockResolvedValueOnce({
+        listings: [{ ...candidates[0], id: 'page-two-candidate' }],
+        page: 2,
+        totalPages: 2,
+      });
+    mockDb.listing.findUnique.mockImplementation(async ({ where }) => ({
+      ...candidates[0],
+      id: where.id,
+    }));
+    mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
+    mockDb.agentMatch.create.mockResolvedValue({});
+    mockDb.agentAction.create.mockResolvedValue({});
+    mockDb.buyingAgent.update.mockResolvedValue({});
+
+    await expect(monitorForMatches('ba-page-cap')).resolves.toBe(20);
+
+    expect(mockSearchPublicListings).toHaveBeenCalledTimes(2);
+    expect(mockSearchPublicListings).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      expect.objectContaining({ page: 1 }),
+    );
+    expect(mockSearchPublicListings).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      expect.objectContaining({ page: 2 }),
+    );
+    expect(mockDb.agentMatch.create).toHaveBeenCalledTimes(20);
+    expect(mockDb.agentMatch.create).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ listingId: 'page-two-candidate' }),
+      }),
+    );
+  });
+
   it('stops paging when search pagination metadata is invalid', async () => {
     mockDb.buyingAgent.findUnique.mockResolvedValue({
       id: 'ba-invalid-pages',

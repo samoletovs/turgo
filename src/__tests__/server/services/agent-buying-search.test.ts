@@ -11,7 +11,15 @@ vi.mock('@/server/services/search-sync', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/server/services/search-sync')>()),
   synchronizeSearch: searchMocks.synchronize,
 }));
+vi.mock('@/server/services/search-read', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/server/services/search-read')>();
+  return {
+    ...actual,
+    searchPublicListings: vi.fn(actual.searchPublicListings),
+  };
+});
 
+import { searchPublicListings } from '@/server/services/search-read';
 import { monitorForMatches } from '@/server/services/agent-buying';
 
 function searchDocument(id: string): SearchDocument {
@@ -80,7 +88,7 @@ describe('buying-agent marketplace search integration', () => {
     });
   });
 
-  it('uses the public filtered search path before excluding prior matches and creating one match', async () => {
+  it('calls the real shared search-read path before excluding prior matches and creating one match', async () => {
     const records = [
       listing('already-matched'),
       listing('new-match'),
@@ -138,6 +146,19 @@ describe('buying-agent marketplace search integration', () => {
 
     await expect(monitorForMatches('buying-agent')).resolves.toBe(1);
 
+    expect(searchPublicListings).toHaveBeenCalledWith(
+      mockDb,
+      expect.objectContaining({
+        query: 'camera',
+        categoryId: 'cat-1',
+        locationId: 'loc-1',
+        condition: 'USED',
+        minPrice: 100,
+        maxPrice: 500,
+        page: 1,
+        limit: 100,
+      }),
+    );
     expect(searchMocks.synchronize).toHaveBeenCalledOnce();
     expect(searchMocks.search).toHaveBeenCalledWith(
       expect.objectContaining({

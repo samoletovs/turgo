@@ -153,17 +153,16 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
     searchCriteria.minPrice = criteria.minPrice;
   }
 
-  const listings: Awaited<ReturnType<typeof searchPublicListings>>['listings'] = [];
+  const searchResults: Awaited<ReturnType<typeof searchPublicListings>>['listings'] = [];
   const seenListingIds = new Set(existingMatchIds);
   let page = 1;
   let totalPages = 1;
-  while (listings.length < 20 && page <= totalPages) {
+  while (page <= totalPages) {
     const result = await searchPublicListings(db, { ...searchCriteria, page });
     for (const listing of result.listings) {
       if (seenListingIds.has(listing.id) || Number(listing.price) > agent.maxBudget) continue;
-      listings.push(listing);
+      searchResults.push(listing);
       seenListingIds.add(listing.id);
-      if (listings.length === 20) break;
     }
     if (
       result.page !== page ||
@@ -175,6 +174,7 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
     totalPages = result.totalPages;
     page++;
   }
+  const listings = searchResults.slice(0, 20);
 
   let newMatches = 0;
 
