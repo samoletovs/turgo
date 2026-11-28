@@ -122,6 +122,7 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
   });
 
   if (!agent || agent.status !== 'ACTIVE') return 0;
+  if (!Number.isFinite(agent.maxBudget) || agent.maxBudget <= 0) return 0;
 
   const criteria = agent.searchCriteria as Record<string, unknown>;
   const existingMatchIds = agent.matches.map((m) => m.listingId);
@@ -158,13 +159,20 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
   let totalPages = 1;
   while (listings.length < 20 && page <= totalPages) {
     const result = await searchPublicListings(db, { ...searchCriteria, page });
-    totalPages = result.totalPages;
     for (const listing of result.listings) {
       if (seenListingIds.has(listing.id) || Number(listing.price) > agent.maxBudget) continue;
       listings.push(listing);
       seenListingIds.add(listing.id);
       if (listings.length === 20) break;
     }
+    if (
+      result.page !== page ||
+      !Number.isSafeInteger(result.totalPages) ||
+      result.totalPages < page
+    ) {
+      break;
+    }
+    totalPages = result.totalPages;
     page++;
   }
 
