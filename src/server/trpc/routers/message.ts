@@ -44,7 +44,10 @@ async function authorizeMessageSend(
     if (!listing) {
       throw new TRPCError({ code: 'NOT_FOUND', message: 'Listing not found' });
     }
-    if (listing.userId === senderId) {
+    if (!listing.userId || listing.userId === senderId) {
+      throw new TRPCError({ code: 'FORBIDDEN', message: 'Unauthorized' });
+    }
+    if (input.receiverId !== listing.userId) {
       throw new TRPCError({ code: 'FORBIDDEN', message: 'Unauthorized' });
     }
 
