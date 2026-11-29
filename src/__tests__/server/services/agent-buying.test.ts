@@ -1,11 +1,17 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { mockDb } from '@/__tests__/setup';
 
+const mockSearchPublicListings = vi.hoisted(() => vi.fn());
+vi.mock('@/server/services/search-read', () => ({
+  searchPublicListings: mockSearchPublicListings,
+}));
+
 import { calculateDealScore, monitorForMatches } from '@/server/services/agent-buying';
 
 // ─── Reset mocks ────────────────────────────────────────────
 beforeEach(() => {
   vi.clearAllMocks();
+  mockSearchPublicListings.mockResolvedValue({ listings: [], page: 1, total: 0, totalPages: 0 });
 });
 
 // ──────────────────────────────────────────────
@@ -226,7 +232,13 @@ describe('monitorForMatches', () => {
     mockDb.buyingAgent.findUnique.mockResolvedValue({
       id: 'ba-1',
       status: 'ACTIVE',
-      searchCriteria: { categoryId: 'cat-1' },
+      searchCriteria: {
+        categoryId: 'cat-1',
+        locationId: 'loc-1',
+        condition: 'USED',
+        keywords: 'camera',
+        minPrice: 100,
+      },
       maxBudget: 500,
       targetPrice: 300,
       matches: [],
@@ -248,7 +260,12 @@ describe('monitorForMatches', () => {
       user: { _count: { reviewsReceived: 2 } },
     };
 
-    mockDb.listing.findMany.mockResolvedValue([fakeListing]);
+    mockSearchPublicListings.mockResolvedValue({
+      listings: [fakeListing],
+      page: 1,
+      total: 1,
+      totalPages: 1,
+    });
     // Mock the inner calculateDealScore calls
     mockDb.listing.findUnique.mockResolvedValue(fakeListing);
     mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
@@ -259,8 +276,31 @@ describe('monitorForMatches', () => {
     const result = await monitorForMatches('ba-1');
 
     expect(result).toBeGreaterThanOrEqual(1);
-    expect(mockDb.agentMatch.create).toHaveBeenCalled();
-    expect(mockDb.agentAction.create).toHaveBeenCalled();
+    expect(mockSearchPublicListings).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        query: 'camera',
+        categoryId: 'cat-1',
+        locationId: 'loc-1',
+        condition: 'USED',
+        minPrice: 100,
+        maxPrice: 500,
+        limit: 100,
+      }),
+    );
+    expect(mockDb.agentMatch.create).toHaveBeenCalledTimes(1);
+    expect(mockDb.agentMatch.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ listingId: 'listing-new', status: 'NEW' }),
+      }),
+    );
+    expect(mockDb.agentAction.create).toHaveBeenCalledTimes(1);
+    expect(mockDb.agentAction.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ actionType: 'MATCH_FOUND' }),
+      }),
+    );
+    expect(mockDb.listing.findMany).not.toHaveBeenCalled();
   });
 
   it('does not create matches below score threshold (30)', async () => {
@@ -288,7 +328,12 @@ describe('monitorForMatches', () => {
       user: { _count: { reviewsReceived: 0 } },
     };
 
-    mockDb.listing.findMany.mockResolvedValue([poorListing]);
+    mockSearchPublicListings.mockResolvedValue({
+      listings: [poorListing],
+      page: 1,
+      total: 1,
+      totalPages: 1,
+    });
     mockDb.listing.findUnique.mockResolvedValue(poorListing);
     mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 100 });
 
@@ -298,30 +343,256 @@ describe('monitorForMatches', () => {
     expect(mockDb.agentMatch.create).not.toHaveBeenCalled();
   });
 
-  it('excludes already-matched listings', async () => {
+  it('continues past existing matches and ignores over-budget listings', async () => {
+    const matches = Array.from({ length: 3 }, (_, index) => ({
+      listingId: `listing-${index}`,
+    }));
     mockDb.buyingAgent.findUnique.mockResolvedValue({
       id: 'ba-3',
       status: 'ACTIVE',
       searchCriteria: {},
       maxBudget: 500,
       targetPrice: 300,
-      matches: [{ listingId: 'listing-already' }],
+      matches,
     });
 
-    mockDb.listing.findMany.mockResolvedValue([]); // None after exclusion
+    const goodListing = {
+      id: 'listing-new',
+      title: 'Good Deal',
+      price: 100,
+      categoryId: 'cat-1',
+      condition: 'USED',
+      description:
+        'A very detailed description that is well over one hundred characters to ensure the listing quality score is fully calculated',
+      negotiable: true,
+      managedByAgent: true,
+      locationId: 'loc-1',
+      createdAt: new Date(Date.now() - 15 * 24 * 60 * 60 * 1000),
+      images: [{ id: 'img-1' }],
+      user: { _count: { reviewsReceived: 5 } },
+    };
+    mockSearchPublicListings
+      .mockResolvedValueOnce({
+        listings: matches.map(({ listingId }) => ({ id: listingId, price: 100 })),
+        page: 1,
+        total: 101,
+        totalPages: 2,
+      })
+      .mockResolvedValueOnce({
+        listings: [{ id: 'listing-over-budget', price: 501 }, goodListing],
+        page: 2,
+        total: 101,
+        totalPages: 2,
+      });
+    mockDb.listing.findUnique.mockResolvedValue(goodListing);
+    mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
+    mockDb.agentMatch.create.mockResolvedValue({});
+    mockDb.agentAction.create.mockResolvedValue({});
+    mockDb.buyingAgent.update.mockResolvedValue({});
 
     const result = await monitorForMatches('ba-3');
 
-    expect(result).toBe(0);
-    // Verify the notIn filter was passed
-    expect(mockDb.listing.findMany).toHaveBeenCalledWith(
+    expect(result).toBe(1);
+    expect(mockSearchPublicListings).toHaveBeenCalledTimes(2);
+    expect(mockSearchPublicListings).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      expect.objectContaining({ maxPrice: 500, page: 1 }),
+    );
+    expect(mockSearchPublicListings).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      expect.objectContaining({ maxPrice: 500, page: 2 }),
+    );
+    expect(mockDb.agentMatch.create).toHaveBeenCalledTimes(1);
+    expect(mockDb.agentMatch.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ listingId: 'listing-new' }) }),
+    );
+    expect(mockDb.agentAction.create).toHaveBeenCalledTimes(1);
+    expect(mockDb.agentAction.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ actionType: 'MATCH_FOUND' }) }),
+    );
+  });
+
+  it('visits every search page before applying the 20-candidate cap', async () => {
+    mockDb.buyingAgent.findUnique.mockResolvedValue({
+      id: 'ba-page-cap',
+      status: 'ACTIVE',
+      searchCriteria: {},
+      maxBudget: 500,
+      targetPrice: 300,
+      matches: [],
+    });
+
+    const candidates = Array.from({ length: 100 }, (_, index) => ({
+      id: `page-one-${index}`,
+      title: 'Good Deal',
+      price: 100,
+      categoryId: 'cat-1',
+      condition: 'USED',
+      description:
+        'A detailed listing description well over one hundred characters for a candidate match.',
+      negotiable: true,
+      managedByAgent: true,
+      locationId: 'loc-1',
+      createdAt: new Date(Date.now() - 15 * 24 * 60 * 60 * 1000),
+      images: [{ id: `img-${index}` }],
+      user: { _count: { reviewsReceived: 5 } },
+    }));
+    mockSearchPublicListings
+      .mockResolvedValueOnce({ listings: candidates, page: 1, total: 101, totalPages: 2 })
+      .mockResolvedValueOnce({
+        listings: [{ ...candidates[0], id: 'page-two-candidate' }],
+        page: 2,
+        total: 101,
+        totalPages: 2,
+      });
+    mockDb.listing.findUnique.mockImplementation(async ({ where }) => ({
+      ...candidates[0],
+      id: where.id,
+    }));
+    mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
+    mockDb.agentMatch.create.mockResolvedValue({});
+    mockDb.agentAction.create.mockResolvedValue({});
+    mockDb.buyingAgent.update.mockResolvedValue({});
+
+    await expect(monitorForMatches('ba-page-cap')).resolves.toBe(20);
+
+    expect(mockSearchPublicListings).toHaveBeenCalledTimes(2);
+    expect(mockSearchPublicListings).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      expect.objectContaining({ page: 1 }),
+    );
+    expect(mockSearchPublicListings).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      expect.objectContaining({ page: 2 }),
+    );
+    expect(mockDb.agentMatch.create).toHaveBeenCalledTimes(20);
+    expect(mockDb.agentMatch.create).not.toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({
-          id: { notIn: ['listing-already'] },
-        }),
+        data: expect.objectContaining({ listingId: 'page-two-candidate' }),
       }),
     );
   });
+
+  it.each([
+    { total: 1, totalPages: Number.POSITIVE_INFINITY },
+    { total: 100, totalPages: Number.MAX_SAFE_INTEGER },
+  ])('stops paging when search pagination metadata is invalid: $totalPages', async (pagination) => {
+    mockDb.buyingAgent.findUnique.mockResolvedValue({
+      id: 'ba-invalid-pages',
+      status: 'ACTIVE',
+      searchCriteria: {},
+      maxBudget: 500,
+      targetPrice: 300,
+      matches: [],
+    });
+    mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+      listings: [{ id: `listing-${page}`, price: 501 }],
+      page,
+      ...pagination,
+    }));
+
+    await expect(monitorForMatches('ba-invalid-pages')).resolves.toBe(0);
+    expect(mockSearchPublicListings).toHaveBeenCalledTimes(1);
+  });
+
+  describe('search paging limits', () => {
+    beforeEach(() => {
+      mockDb.buyingAgent.findUnique.mockResolvedValue({
+        id: 'ba-paging',
+        status: 'ACTIVE',
+        searchCriteria: {},
+        maxBudget: 500,
+        targetPrice: 300,
+        matches: [],
+      });
+    });
+
+    it('stops after five pages even when consistent metadata reports many more', async () => {
+      mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+        listings: Array.from({ length: 100 }, (_, index) => ({
+          id: `page-${page}-${index}`,
+          price: 501,
+        })),
+        page,
+        total: 10_000,
+        totalPages: 100,
+      }));
+
+      await expect(monitorForMatches('ba-paging')).resolves.toBe(0);
+      expect(mockSearchPublicListings).toHaveBeenCalledTimes(5);
+      expect(mockSearchPublicListings).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ page: 5 }),
+      );
+    });
+
+    it('stops on an empty page', async () => {
+      mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+        listings: [],
+        page,
+        total: 300,
+        totalPages: 3,
+      }));
+
+      await expect(monitorForMatches('ba-paging')).resolves.toBe(0);
+      expect(mockSearchPublicListings).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops when a page repeats listing IDs from an earlier page', async () => {
+      mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+        listings: [{ id: 'same-listing', price: 501 }],
+        page,
+        total: 300,
+        totalPages: 3,
+      }));
+
+      await expect(monitorForMatches('ba-paging')).resolves.toBe(0);
+      expect(mockSearchPublicListings).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it.each([
+    ['negative minPrice', { minPrice: -1 }],
+    ['string minPrice', { minPrice: '100' }],
+    ['non-finite minPrice', { minPrice: Number.NaN }],
+    ['unknown condition', { condition: 'BROKEN' }],
+    ['non-string categoryId', { categoryId: 42 }],
+    ['non-string locationId', { locationId: ['loc-1'] }],
+    ['non-string keywords', { keywords: { contains: 'camera' } }],
+    ['null criteria', null],
+  ])('stops discovery instead of widening the search for %s', async (_label, searchCriteria) => {
+    mockDb.buyingAgent.findUnique.mockResolvedValue({
+      id: 'ba-malformed-criteria',
+      status: 'ACTIVE',
+      searchCriteria,
+      maxBudget: 500,
+      targetPrice: 300,
+      matches: [],
+    });
+
+    await expect(monitorForMatches('ba-malformed-criteria')).resolves.toBe(0);
+    expect(mockSearchPublicListings).not.toHaveBeenCalled();
+  });
+
+  it.each([0, Number.NaN, Number.POSITIVE_INFINITY])(
+    'does not search with invalid budget %s',
+    async (maxBudget) => {
+      mockDb.buyingAgent.findUnique.mockResolvedValue({
+        id: 'ba-invalid-budget',
+        status: 'ACTIVE',
+        searchCriteria: {},
+        maxBudget,
+        matches: [],
+      });
+
+      await expect(monitorForMatches('ba-invalid-budget')).resolves.toBe(0);
+      expect(mockSearchPublicListings).not.toHaveBeenCalled();
+    },
+  );
 
   it('updates agent match count after finding matches', async () => {
     mockDb.buyingAgent.findUnique.mockResolvedValue({
@@ -349,7 +620,12 @@ describe('monitorForMatches', () => {
       user: { _count: { reviewsReceived: 5 } },
     };
 
-    mockDb.listing.findMany.mockResolvedValue([goodListing]);
+    mockSearchPublicListings.mockResolvedValue({
+      listings: [goodListing],
+      page: 1,
+      total: 1,
+      totalPages: 1,
+    });
     mockDb.listing.findUnique.mockResolvedValue(goodListing);
     mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
     mockDb.agentMatch.create.mockResolvedValue({});

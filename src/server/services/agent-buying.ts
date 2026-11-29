@@ -3,12 +3,13 @@
  */
 
 import { db } from '@/server/db';
-import type { Prisma } from '@prisma/client';
 import type { DealScoreBreakdown } from '@/types';
 import { getBuyingStrategy } from './strategies/registry';
 import { processIncomingOffer } from './agent-selling';
 import type { BuyingAgentContext, ListingContext, OfferContext } from './strategies/types';
 import { URGENCY_HOURS } from '@/lib/constants';
+import { searchPublicListings } from './search-read';
+import type { SearchListingsParams } from './search';
 
 /** Calculate deal score (0-100) for a listing match */
 export async function calculateDealScore(params: {
@@ -113,6 +114,45 @@ export async function calculateDealScore(params: {
   };
 }
 
+/** Search pages one monitoring run may request: 500 results, the shared search's sync ceiling. */
+const MAX_SEARCH_PAGES = 5;
+
+type BuyingSearchCriteria = Pick<
+  SearchListingsParams,
+  'query' | 'categoryId' | 'locationId' | 'condition' | 'minPrice'
+>;
+
+/** Map stored buying criteria to search input, or null when a present field is malformed. */
+function buyingSearchCriteria(value: unknown): BuyingSearchCriteria | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const { keywords, categoryId, locationId, condition, minPrice } = value as Record<
+    string,
+    unknown
+  >;
+  const optionalString = (field: unknown) => field == null || typeof field === 'string';
+  // Dropping a malformed field would widen discovery beyond what the agent asked for.
+  if (
+    !optionalString(keywords) ||
+    !optionalString(categoryId) ||
+    !optionalString(locationId) ||
+    (condition != null &&
+      condition !== 'NEW' &&
+      condition !== 'USED' &&
+      condition !== 'REFURBISHED') ||
+    (minPrice != null &&
+      (typeof minPrice !== 'number' || !Number.isFinite(minPrice) || minPrice < 0))
+  ) {
+    return null;
+  }
+
+  const criteria: BuyingSearchCriteria = { query: typeof keywords === 'string' ? keywords : '' };
+  if (typeof categoryId === 'string' && categoryId) criteria.categoryId = categoryId;
+  if (typeof locationId === 'string' && locationId) criteria.locationId = locationId;
+  if (typeof condition === 'string') criteria.condition = condition;
+  if (typeof minPrice === 'number') criteria.minPrice = minPrice;
+  return criteria;
+}
+
 /** Monitor listings for buying agent matches */
 export async function monitorForMatches(buyingAgentId: string): Promise<number> {
   const agent = await db.buyingAgent.findUnique({
@@ -121,44 +161,55 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
   });
 
   if (!agent || agent.status !== 'ACTIVE') return 0;
+  if (!Number.isFinite(agent.maxBudget) || agent.maxBudget <= 0) return 0;
 
-  const criteria = agent.searchCriteria as Record<string, unknown>;
-  const existingMatchIds = agent.matches.map((m) => m.listingId);
+  const criteria = buyingSearchCriteria(agent.searchCriteria);
+  if (!criteria) return 0;
 
-  // Build query from criteria
-  const where: Prisma.ListingWhereInput = {
-    status: 'ACTIVE',
-    id: { notIn: existingMatchIds },
-    price: { lte: agent.maxBudget },
+  const existingMatchIds = new Set(agent.matches.map((m) => m.listingId));
+  const searchPageSize = 100;
+  const searchCriteria: SearchListingsParams = {
+    ...criteria,
+    maxPrice: agent.maxBudget,
+    limit: searchPageSize,
   };
 
-  if (criteria.categoryId) where.categoryId = criteria.categoryId as string;
-  if (criteria.locationId) where.locationId = criteria.locationId as string;
-  if (criteria.condition) where.condition = criteria.condition as Prisma.EnumListingConditionFilter;
-  if (criteria.minPrice) {
-    where.price = {
-      ...((where.price as object) || {}),
-      gte: criteria.minPrice as number,
-    };
+  const searchResults: Awaited<ReturnType<typeof searchPublicListings>>['listings'] = [];
+  const returnedListingIds = new Set<string>();
+  let page = 1;
+  let totalPages = 1;
+  while (page <= totalPages && page <= MAX_SEARCH_PAGES) {
+    const result = await searchPublicListings(db, { ...searchCriteria, page });
+    let repeatedListingId = false;
+    for (const listing of result.listings) {
+      if (returnedListingIds.has(listing.id)) {
+        repeatedListingId = true;
+        continue;
+      }
+      returnedListingIds.add(listing.id);
+      if (existingMatchIds.has(listing.id) || Number(listing.price) > agent.maxBudget) continue;
+      searchResults.push(listing);
+    }
+    const expectedTotalPages =
+      Number.isSafeInteger(result.total) && result.total >= 0
+        ? Math.ceil(result.total / searchPageSize)
+        : Number.NaN;
+    if (
+      result.listings.length === 0 ||
+      repeatedListingId ||
+      result.page !== page ||
+      !Number.isSafeInteger(result.total) ||
+      result.total < 0 ||
+      !Number.isSafeInteger(result.totalPages) ||
+      result.totalPages !== expectedTotalPages ||
+      result.totalPages < page
+    ) {
+      break;
+    }
+    totalPages = result.totalPages;
+    page++;
   }
-  if (criteria.keywords) {
-    where.OR = [
-      { title: { contains: criteria.keywords as string, mode: 'insensitive' } },
-      {
-        description: {
-          contains: criteria.keywords as string,
-          mode: 'insensitive',
-        },
-      },
-    ];
-  }
-
-  // Find new matches
-  const listings = await db.listing.findMany({
-    where,
-    orderBy: { createdAt: 'desc' },
-    take: 20,
-  });
+  const listings = searchResults.slice(0, 20);
 
   let newMatches = 0;
 
@@ -168,7 +219,7 @@ export async function monitorForMatches(buyingAgentId: string): Promise<number> 
       categoryId: listing.categoryId,
       targetPrice: agent.targetPrice ?? agent.maxBudget,
       maxBudget: agent.maxBudget,
-      locationId: criteria.locationId as string | undefined,
+      locationId: criteria.locationId,
     });
 
     // Only create matches above threshold
