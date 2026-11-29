@@ -71,6 +71,46 @@ function listing(id: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
+const nonmatchingIds = [
+  'below-minimum',
+  'over-budget',
+  'private-listing',
+  'wrong-category',
+  'wrong-location',
+  'wrong-condition',
+];
+
+type Where = Record<string, unknown>;
+
+/** Minimal in-memory evaluation of the Prisma listing filters used by search-read. */
+function matchesWhere(record: Record<string, unknown>, where: Where): boolean {
+  return Object.entries(where).every(([field, condition]) => {
+    if (field === 'AND') return (condition as Where[]).every((part) => matchesWhere(record, part));
+    if (field === 'OR') return (condition as Where[]).some((part) => matchesWhere(record, part));
+    const value = record[field];
+    if (typeof condition !== 'object' || condition === null) return value === condition;
+    const filter = condition as Where;
+    return Object.entries(filter).every(([operator, operand]) => {
+      switch (operator) {
+        case 'in':
+          return (operand as unknown[]).includes(value);
+        case 'gte':
+          return Number(value) >= Number(operand);
+        case 'lte':
+          return Number(value) <= Number(operand);
+        case 'contains':
+          return filter.mode === 'insensitive'
+            ? String(value).toLowerCase().includes(String(operand).toLowerCase())
+            : String(value).includes(String(operand));
+        case 'mode':
+          return true;
+        default:
+          throw new Error(`Unsupported listing filter: ${field}.${operator}`);
+      }
+    });
+  });
+}
+
 describe('buying-agent marketplace search integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -80,21 +120,22 @@ describe('buying-agent marketplace search integration', () => {
       hits: [
         searchDocument('already-matched'),
         searchDocument('new-match'),
-        searchDocument('below-minimum'),
-        searchDocument('over-budget'),
-        searchDocument('private-listing'),
+        ...nonmatchingIds.map(searchDocument),
       ],
-      totalHits: 5,
+      totalHits: 2 + nonmatchingIds.length,
     });
   });
 
   it('calls the real shared search-read path before excluding prior matches and creating one match', async () => {
-    const records = [
+    const records: Record<string, unknown>[] = [
       listing('already-matched'),
       listing('new-match'),
       listing('below-minimum', { price: 50 }),
       listing('over-budget', { price: 501 }),
       listing('private-listing', { status: 'DRAFT' }),
+      listing('wrong-category', { categoryId: 'cat-2' }),
+      listing('wrong-location', { locationId: 'loc-2' }),
+      listing('wrong-condition', { condition: 'NEW' }),
     ];
     mockDb.buyingAgent.findUnique.mockResolvedValue({
       id: 'buying-agent',
@@ -110,35 +151,16 @@ describe('buying-agent marketplace search integration', () => {
       targetPrice: 300,
       matches: [{ listingId: 'already-matched' }],
     });
-    mockDb.listing.count.mockResolvedValue(2);
-    mockDb.listing.findMany.mockImplementation(async ({ where }) => {
-      const candidateIds =
-        typeof where === 'object' &&
-        where !== null &&
-        'AND' in where &&
-        Array.isArray(where.AND) &&
-        typeof where.AND[1] === 'object' &&
-        where.AND[1] !== null &&
-        'id' in where.AND[1] &&
-        typeof where.AND[1].id === 'object' &&
-        where.AND[1].id !== null &&
-        'in' in where.AND[1].id &&
-        Array.isArray(where.AND[1].id.in)
-          ? where.AND[1].id.in
-          : [];
-
-      return records.filter(
-        (record) =>
-          record.status === 'ACTIVE' &&
-          record.categoryId === 'cat-1' &&
-          record.locationId === 'loc-1' &&
-          record.condition === 'USED' &&
-          Number(record.price) >= 100 &&
-          Number(record.price) <= 500 &&
-          candidateIds.includes(record.id),
-      );
-    });
-    mockDb.listing.findUnique.mockResolvedValue(records[1]);
+    // Evaluate whatever filter the shared search path builds, so a missing filter lets
+    // nonmatching records through instead of being masked by a hard-coded fixture filter.
+    const filterRecords = (where: Where) => records.filter((record) => matchesWhere(record, where));
+    mockDb.listing.count.mockImplementation(async ({ where }) => filterRecords(where).length);
+    mockDb.listing.findMany.mockImplementation(async ({ where, skip = 0, take }) =>
+      filterRecords(where).slice(skip, take === undefined ? undefined : skip + take),
+    );
+    mockDb.listing.findUnique.mockImplementation(
+      async ({ where }) => records.find((record) => record.id === where.id) ?? null,
+    );
     mockDb.marketSnapshot.findFirst.mockResolvedValue({ medianPrice: 300 });
     mockDb.agentMatch.create.mockResolvedValue({});
     mockDb.agentAction.create.mockResolvedValue({});
@@ -213,5 +235,14 @@ describe('buying-agent marketplace search integration', () => {
         data: expect.objectContaining({ actionType: 'MATCH_FOUND' }),
       }),
     );
+
+    const scoredIds = mockDb.listing.findUnique.mock.calls.map(([args]) => args.where.id);
+    const matchedIds = mockDb.agentMatch.create.mock.calls.map(([args]) => args.data.listingId);
+    expect(scoredIds).toEqual(['new-match']);
+    expect(matchedIds).toEqual(['new-match']);
+    for (const id of nonmatchingIds) {
+      expect(scoredIds).not.toContain(id);
+      expect(matchedIds).not.toContain(id);
+    }
   });
 });

@@ -489,14 +489,93 @@ describe('monitorForMatches', () => {
       targetPrice: 300,
       matches: [],
     });
-    mockSearchPublicListings.mockResolvedValue({
-      listings: [],
-      page: 1,
+    mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+      listings: [{ id: `listing-${page}`, price: 501 }],
+      page,
       ...pagination,
-    });
+    }));
 
     await expect(monitorForMatches('ba-invalid-pages')).resolves.toBe(0);
     expect(mockSearchPublicListings).toHaveBeenCalledTimes(1);
+  });
+
+  describe('search paging limits', () => {
+    beforeEach(() => {
+      mockDb.buyingAgent.findUnique.mockResolvedValue({
+        id: 'ba-paging',
+        status: 'ACTIVE',
+        searchCriteria: {},
+        maxBudget: 500,
+        targetPrice: 300,
+        matches: [],
+      });
+    });
+
+    it('stops after five pages even when consistent metadata reports many more', async () => {
+      mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+        listings: Array.from({ length: 100 }, (_, index) => ({
+          id: `page-${page}-${index}`,
+          price: 501,
+        })),
+        page,
+        total: 10_000,
+        totalPages: 100,
+      }));
+
+      await expect(monitorForMatches('ba-paging')).resolves.toBe(0);
+      expect(mockSearchPublicListings).toHaveBeenCalledTimes(5);
+      expect(mockSearchPublicListings).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ page: 5 }),
+      );
+    });
+
+    it('stops on an empty page', async () => {
+      mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+        listings: [],
+        page,
+        total: 300,
+        totalPages: 3,
+      }));
+
+      await expect(monitorForMatches('ba-paging')).resolves.toBe(0);
+      expect(mockSearchPublicListings).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops when a page repeats listing IDs from an earlier page', async () => {
+      mockSearchPublicListings.mockImplementation(async (_database, { page }) => ({
+        listings: [{ id: 'same-listing', price: 501 }],
+        page,
+        total: 300,
+        totalPages: 3,
+      }));
+
+      await expect(monitorForMatches('ba-paging')).resolves.toBe(0);
+      expect(mockSearchPublicListings).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it.each([
+    ['negative minPrice', { minPrice: -1 }],
+    ['string minPrice', { minPrice: '100' }],
+    ['non-finite minPrice', { minPrice: Number.NaN }],
+    ['unknown condition', { condition: 'BROKEN' }],
+    ['non-string categoryId', { categoryId: 42 }],
+    ['non-string locationId', { locationId: ['loc-1'] }],
+    ['non-string keywords', { keywords: { contains: 'camera' } }],
+    ['null criteria', null],
+  ])('stops discovery instead of widening the search for %s', async (_label, searchCriteria) => {
+    mockDb.buyingAgent.findUnique.mockResolvedValue({
+      id: 'ba-malformed-criteria',
+      status: 'ACTIVE',
+      searchCriteria,
+      maxBudget: 500,
+      targetPrice: 300,
+      matches: [],
+    });
+
+    await expect(monitorForMatches('ba-malformed-criteria')).resolves.toBe(0);
+    expect(mockSearchPublicListings).not.toHaveBeenCalled();
   });
 
   it.each([0, Number.NaN, Number.POSITIVE_INFINITY])(
