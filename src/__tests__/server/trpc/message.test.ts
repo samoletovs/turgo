@@ -105,6 +105,15 @@ describe('message.send', () => {
     expect(result.content).toBe(validInput.content);
     expect(mockDb.message.create).toHaveBeenCalledOnce();
     expect(mockDb.conversation.update).toHaveBeenCalledOnce();
+    // Without a conversationId, only the sender's own buyer conversation with the listing owner is reused
+    expect(mockDb.conversation.findFirst).toHaveBeenCalledWith({
+      where: { listingId: validCuid, buyerId: 'user-1', sellerId: validCuid2 },
+    });
+    expect(mockDb.message.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ conversationId: 'conv-1', receiverId: validCuid2 }),
+      }),
+    );
   });
 
   it('creates a new conversation when none exists', async () => {
@@ -287,6 +296,23 @@ describe('message.send', () => {
     expect(emitMessage).not.toHaveBeenCalled();
   });
 
+  it('rejects a seller addressing themself in their own conversation', async () => {
+    mockDb.conversation.findUnique.mockResolvedValue({
+      buyerId: validCuid3,
+      sellerId: validCuid2,
+      listingId: validCuid,
+    });
+
+    const caller = createCaller(authedCtx(validCuid2));
+    await expect(
+      caller.message.send({ ...validInput, conversationId: validCuid, receiverId: validCuid2 }),
+    ).rejects.toThrow('Unauthorized');
+
+    const { emitMessage } = await import('@/server/socket');
+    expect(mockDb.message.create).not.toHaveBeenCalled();
+    expect(emitMessage).not.toHaveBeenCalled();
+  });
+
   it('rejects sending to the listing owner before creating or emitting a message', async () => {
     mockDb.listing.findUnique.mockResolvedValue({ userId: validCuid3 });
 
@@ -442,6 +468,21 @@ describe('message.sendOffer', () => {
     });
 
     const caller = createCaller(authedCtx('outsider'));
+    await expect(caller.message.sendOffer(validInput)).rejects.toThrow('Unauthorized');
+
+    const { emitMessage } = await import('@/server/socket');
+    expect(mockDb.message.create).not.toHaveBeenCalled();
+    expect(emitMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects an offer into a conversation for a different listing', async () => {
+    mockDb.conversation.findUnique.mockResolvedValue({
+      buyerId: 'user-1',
+      sellerId: validCuid2,
+      listingId: validCuid3,
+    });
+
+    const caller = createCaller(authedCtx());
     await expect(caller.message.sendOffer(validInput)).rejects.toThrow('Unauthorized');
 
     const { emitMessage } = await import('@/server/socket');
