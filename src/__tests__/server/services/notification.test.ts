@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mockDb } from '@/__tests__/setup';
 
 // ── Mocks ────────────────────────────────────────────────────
@@ -160,6 +160,21 @@ describe('createNotification', () => {
   describe('push delivery cleanup', () => {
     beforeEach(() => {
       vi.clearAllMocks();
+      vi.stubEnv('NEXT_PUBLIC_VAPID_PUBLIC_KEY', 'vapid-public');
+      vi.stubEnv('VAPID_PRIVATE_KEY', 'vapid-private');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('skips delivery when the VAPID key pair is incomplete', async () => {
+      vi.stubEnv('VAPID_PRIVATE_KEY', '');
+      const { default: webpush } = await import('web-push');
+      const { sendPushNotification } = await import('@/server/services/notification');
+      await sendPushNotification({ userId: 'user-1', title: 'New message', body: 'Hello' });
+      expect(mockDb.pushSubscription.findMany).not.toHaveBeenCalled();
+      expect(webpush.sendNotification).not.toHaveBeenCalled();
     });
 
     it('sends VAPID-authenticated payloads and removes only expired endpoints', async () => {
@@ -186,7 +201,11 @@ describe('createNotification', () => {
           body: 'Hello',
           url: '/messages',
         });
-        expect(webpush.setVapidDetails).toHaveBeenCalledOnce();
+        expect(webpush.setVapidDetails).toHaveBeenCalledWith(
+          'mailto:support@turgo.lv',
+          'vapid-public',
+          'vapid-private',
+        );
         expect(webpush.sendNotification).toHaveBeenCalledTimes(4);
         const payload = vi.mocked(webpush.sendNotification).mock.calls[0][1];
         expect(typeof payload).toBe('string');

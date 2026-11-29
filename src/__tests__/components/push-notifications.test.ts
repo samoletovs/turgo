@@ -161,7 +161,7 @@ describe('push session reconciliation', () => {
   it('cancels a delayed enable across sign-out/sign-in through the real provider tree', async () => {
     subscribed = false;
     let finishKeyRequest: (() => void) | undefined;
-    mocks.getKey.mockImplementationOnce(
+    mocks.getKey.mockResolvedValueOnce({ key: 'BAEC' }).mockImplementationOnce(
       () =>
         new Promise<{ key: string }>((resolve) => {
           finishKeyRequest = () => resolve({ key: 'BAEC' });
@@ -173,7 +173,8 @@ describe('push session reconciliation', () => {
       operation = currentState().setEnabled(true);
     });
 
-    expect(mocks.getKey).toHaveBeenCalledOnce();
+    // The first key request is the availability check on load; the second is the delayed opt-in.
+    expect(mocks.getKey).toHaveBeenCalledTimes(2);
     mocks.userId = null;
     await render();
     mocks.userId = 'user-b';
@@ -230,5 +231,18 @@ describe('push session reconciliation', () => {
     expect(mocks.register).not.toHaveBeenCalled();
     expect(mocks.remove).not.toHaveBeenCalled();
     expect(currentState()).toMatchObject({ enabled: false, available: false });
+  });
+
+  it('does not offer opt-in or prompt for permission when the server has no VAPID key', async () => {
+    subscribed = false;
+    mocks.getKey.mockResolvedValue({ key: '' });
+    await render();
+    await vi.waitFor(() => expect(mocks.getKey).toHaveBeenCalledOnce());
+    await act(async () => {});
+    expect(currentState()).toMatchObject({ enabled: false, available: false });
+
+    await act(async () => currentState().setEnabled(true));
+    expect(Notification.requestPermission).not.toHaveBeenCalled();
+    expect(pushManager.subscribe).not.toHaveBeenCalled();
   });
 });

@@ -14,9 +14,14 @@ import { APP_URL, APP_NAME } from '@/lib/constants';
 // WEB PUSH
 // ──────────────────────────────────────────────
 
-const VAPID_PUBLIC_KEY = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || '';
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || `mailto:support@turgo.lv`;
+/** Push needs the full key pair: a public key alone produces undeliverable subscriptions. */
+function getVapidConfig() {
+  const publicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || '';
+  const privateKey = process.env.VAPID_PRIVATE_KEY || '';
+  if (!publicKey || !privateKey) return null;
+  const subject = process.env.VAPID_SUBJECT || 'mailto:support@turgo.lv';
+  return { publicKey, privateKey, subject };
+}
 
 /** Send a web push notification to all user's subscribed devices */
 export async function sendPushNotification(params: {
@@ -28,6 +33,9 @@ export async function sendPushNotification(params: {
   tag?: string;
   data?: Record<string, unknown>;
 }): Promise<void> {
+  const vapid = getVapidConfig();
+  if (!vapid) return;
+
   const subscriptions = await db.pushSubscription.findMany({
     where: { userId: params.userId },
   });
@@ -38,9 +46,9 @@ export async function sendPushNotification(params: {
   let webpush: typeof import('web-push');
   try {
     webpush = (await import('web-push')).default;
-    webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+    webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
   } catch {
-    console.warn('[Push] web-push not available, skipping push notifications');
+    console.warn('[Push] web-push unavailable or VAPID configuration invalid, skipping push');
     return;
   }
 
@@ -477,7 +485,7 @@ export async function removePushSubscription(userId: string, endpoint: string): 
   });
 }
 
-/** Get VAPID public key for client registration */
+/** Get VAPID public key for client registration; empty when push cannot be delivered */
 export function getVapidPublicKey(): string {
-  return VAPID_PUBLIC_KEY;
+  return getVapidConfig()?.publicKey ?? '';
 }

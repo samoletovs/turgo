@@ -65,6 +65,8 @@ unsubscribes that browser; signing in again requires opting in again.
 Generate VAPID keys with `npx web-push generate-vapid-keys` and configure
 `NEXT_PUBLIC_VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` on the
 server. Keep the private key secret and retain the same key pair across releases.
+Push stays off until both keys are set: the settings toggle is disabled (no
+permission prompt) and no delivery is attempted.
 Registration accepts the standard Chrome/Firefox/Edge/Safari push providers.
 Expired endpoints (404/410) are removed; transient delivery failures are retried
 on subsequent notifications.

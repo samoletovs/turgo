@@ -64,9 +64,14 @@ export function PushNotifications({ children }: { children: React.ReactNode }) {
       const subscription = await worker.pushManager.getSubscription();
       if (cancelled) return;
       if (status === 'authenticated' && userId) {
-        setEnabled(!!subscription && Notification.permission === 'granted');
-        setAvailable(true);
-        if (subscription && Notification.permission === 'granted') {
+        const active = !!subscription && Notification.permission === 'granted';
+        // Offer opt-in only when the server can deliver; an active subscription stays removable.
+        // A failed key check keeps the control usable so opting in can retry it.
+        const configured = active || (await api.getKey().then(Boolean, () => true));
+        if (cancelled) return;
+        setEnabled(active);
+        setAvailable(configured);
+        if (subscription && active) {
           await savePushSubscription(subscription, api);
         }
       } else {

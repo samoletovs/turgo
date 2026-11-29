@@ -91,4 +91,16 @@ describe('push subscription endpoints', () => {
       success: true,
     });
   });
+
+  it('exposes the VAPID public key only when the full key pair is configured', async () => {
+    try {
+      vi.stubEnv('NEXT_PUBLIC_VAPID_PUBLIC_KEY', 'vapid-public');
+      vi.stubEnv('VAPID_PRIVATE_KEY', '');
+      await expect(caller().getVapidKey()).resolves.toEqual({ key: '' });
+      vi.stubEnv('VAPID_PRIVATE_KEY', 'vapid-private');
+      await expect(caller().getVapidKey()).resolves.toEqual({ key: 'vapid-public' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
