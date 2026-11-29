@@ -47,10 +47,8 @@ async function authorizeMessageSend(
     if (!listing.userId || listing.userId === senderId) {
       throw new TRPCError({ code: 'FORBIDDEN', message: 'Unauthorized' });
     }
-    if (input.receiverId !== listing.userId) {
-      throw new TRPCError({ code: 'FORBIDDEN', message: 'Unauthorized' });
-    }
 
+    // Route only to the listing owner; the client-supplied receiverId is ignored.
     return listing.userId;
   }
 

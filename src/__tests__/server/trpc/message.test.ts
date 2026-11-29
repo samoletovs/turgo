@@ -281,16 +281,51 @@ describe('message.send', () => {
     expect(emitMessage).not.toHaveBeenCalled();
   });
 
-  it('rejects a receiver that does not own the listing before creating or emitting a message', async () => {
+  it('routes a new-conversation send to the listing owner, ignoring a forged receiverId', async () => {
+    mockDb.listing.findUnique
+      .mockResolvedValueOnce({ userId: validCuid2 })
+      .mockResolvedValueOnce({ title: 'Cool Item' });
+    mockDb.conversation.findFirst.mockResolvedValue(null);
+    mockDb.conversation.create.mockResolvedValue({ id: 'conv-owner' });
+    mockDb.message.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
+      id: 'msg-owner',
+      ...data,
+      createdAt: new Date(),
+      sender: { id: 'user-1', name: 'Test', avatar: null },
+    }));
+    mockDb.conversation.update.mockResolvedValue({});
+    mockDb.user.findUnique.mockResolvedValue({ id: validCuid2 });
+
+    const caller = createCaller(authedCtx());
+    await caller.message.send({ ...validInput, receiverId: validCuid3 });
+
+    const { emitMessage } = await import('@/server/socket');
+    expect(mockDb.conversation.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ sellerId: validCuid2 }) }),
+    );
+    expect(mockDb.conversation.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ sellerId: validCuid2 }) }),
+    );
+    expect(mockDb.message.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ receiverId: validCuid2 }) }),
+    );
+    expect(emitMessage).toHaveBeenCalledWith(expect.objectContaining({ receiverId: validCuid2 }));
+    expect(mockDb.user.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: validCuid2 } }),
+    );
+  });
+
+  it('rejects a send with no client receiverId before creating or emitting a message', async () => {
     mockDb.listing.findUnique.mockResolvedValue({ userId: validCuid2 });
 
     const caller = createCaller(authedCtx());
+    const { receiverId: _omitted, ...withoutReceiver } = validInput;
     await expect(
-      caller.message.send({ ...validInput, receiverId: validCuid3 }),
-    ).rejects.toThrow('Unauthorized');
+      // @ts-expect-error receiverId is required by the input schema
+      caller.message.send(withoutReceiver),
+    ).rejects.toThrow();
 
     const { emitMessage } = await import('@/server/socket');
-    expect(mockDb.conversation.findFirst).not.toHaveBeenCalled();
     expect(mockDb.conversation.create).not.toHaveBeenCalled();
     expect(mockDb.message.create).not.toHaveBeenCalled();
     expect(emitMessage).not.toHaveBeenCalled();
