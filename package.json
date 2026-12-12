@@ -104,9 +104,11 @@
   },
   "overrides": {
     "deepmerge-ts": "^8.0.1",
+    "effect": "^3.22.1",
     "prisma": {
       "mysql2": "3.23.1"
-    }
+    },
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.59.1",

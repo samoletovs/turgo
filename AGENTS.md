@@ -36,6 +36,13 @@ The scoped `prisma` → `mysql2` override patches the CLI's transitive MySQL dri
 while Turgo continues to use PostgreSQL. Remove it only when Prisma's resolved
 dependency is itself patched (currently `mysql2 >= 3.23.1`).
 
+The `effect` and `ws` overrides do the same for two pinned transitive versions.
+`@prisma/config` pins `effect` 3.20.0, which is affected by GHSA-7589-6fvf-x4pw.
+`engine.io-client` and `socket.io-adapter` 2.5.8 pin `ws` at `~8.21.0`, which is
+affected by GHSA-37g9-w4hg-h9qr.
+Remove each override only after the upstream package resolves `effect >= 3.22.1`
+or `ws >= 8.23.0` without it.
+
 ## Project structure
 
 ```text
