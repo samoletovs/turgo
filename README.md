@@ -3,6 +3,25 @@
 turgo is an agent-first classifieds marketplace for Baltic buyers and sellers.
 It supports agent-assisted, quick, and manual listing flows.
 
+## Solution flow
+
+A buyer searches published listings. The search index helps find candidates,
+but current public database records determine which listings the buyer sees.
+
+```mermaid
+flowchart TD
+    Search["Buyer searches or filters listings"] --> Sync["Reconcile the search index with public listings"]
+    Sync --> Index{"Usable, complete index results?"}
+    Index -->|Yes| Verify["Verify candidate IDs against current public records"]
+    Index -->|No| DB["Use the database search"]
+    Verify -->|Mismatch| DB
+    Verify -->|Match| Results["Return current public listings"]
+    DB --> Results
+```
+
+Follow the [search route](src/server/trpc/routers/search.ts) and
+[database verification and fallback](src/server/services/search-read.ts).
+
 ## Research question
 
 turgo tests the NauroLabs question **"Do we still need apps?"** It asks whether

@@ -6,6 +6,12 @@ their provider routing are unchanged by this retirement migration.
 
 > Read by GitHub Copilot coding agent when auto-implementing issues.
 
+## Diagram maintenance
+
+Update the [solution flow](README.md#solution-flow) in the same PR when a depicted
+trigger, decision, handoff, store or outcome changes. Check its source links and
+preview the diagram. An internal refactor that changes neither needs no redraw.
+
 ## Project
 
 Turgo — agent-first classifieds platform. Next.js 16 + React 19 + TypeScript + Prisma + tRPC + PostgreSQL + Redis + Azure AI Search.
