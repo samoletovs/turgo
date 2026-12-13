@@ -1,13 +1,44 @@
 import { z } from 'zod';
 import { TRPCError } from '@trpc/server';
 import type { Prisma } from '@prisma/client';
-import { createTRPCRouter, protectedProcedure, createRateLimitedProcedure } from '@/server/trpc';
+import {
+  type TRPCContext,
+  createTRPCRouter,
+  protectedProcedure,
+  createRateLimitedProcedure,
+} from '@/server/trpc';
 import {
   createSellingAgentSchema,
   createBuyingAgentSchema,
   updateAgentStatusSchema,
 } from '@/lib/validators';
 import { RATE_LIMITS } from '@/lib/constants';
+import { isPublicListingStatus } from '@/server/services/listing-view';
+
+/**
+ * The caller's selling agent for an offer on the caller's own listing. Same NOT_FOUND
+ * for a missing offer and for someone else's, so offer IDs reveal nothing.
+ */
+async function findOwnOfferAgentId(
+  db: TRPCContext['db'],
+  userId: string,
+  offerId: string,
+): Promise<string> {
+  const offer = await db.offer.findUnique({
+    where: { id: offerId },
+    select: { sellingAgentId: true, listingId: true },
+  });
+  const agent = offer?.sellingAgentId
+    ? await db.sellingAgent.findFirst({
+        where: { id: offer.sellingAgentId, userId, listingId: offer.listingId },
+        select: { id: true, listing: { select: { userId: true } } },
+      })
+    : null;
+  if (!agent || agent.listing.userId !== userId) {
+    throw new TRPCError({ code: 'NOT_FOUND', message: 'Offer not found' });
+  }
+  return agent.id;
+}
 
 export const agentRouter = createTRPCRouter({
   /** Create a selling agent */
@@ -375,12 +406,39 @@ export const agentRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
+      const buyerId = ctx.session.user.id!;
+      const agent = await ctx.db.sellingAgent.findFirst({
+        where: { id: input.sellingAgentId, listingId: input.listingId },
+        select: { userId: true, listing: { select: { userId: true, status: true } } },
+      });
+      // Same answer for a missing agent, another listing's agent and a listing that is not
+      // public, so the offer cannot land in another seller's offer list.
+      if (
+        !agent ||
+        agent.userId !== agent.listing.userId ||
+        !isPublicListingStatus(agent.listing.status)
+      ) {
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'Listing not found' });
+      }
+      if (agent.listing.userId === buyerId) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'You cannot make an offer on your own listing',
+        });
+      }
+      if (agent.listing.status !== 'ACTIVE') {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'This listing is no longer accepting offers',
+        });
+      }
+
       const { processIncomingOffer } = await import('@/server/services/agent-selling');
 
       return processIncomingOffer({
         sellingAgentId: input.sellingAgentId,
         listingId: input.listingId,
-        buyerId: ctx.session.user.id!,
+        buyerId,
         offerPrice: input.offerPrice,
         message: input.message,
       });
@@ -412,18 +470,20 @@ export const agentRouter = createTRPCRouter({
   acceptOffer: protectedProcedure
     .input(z.object({ offerId: z.string().cuid() }))
     .mutation(async ({ ctx, input }) => {
+      const sellingAgentId = await findOwnOfferAgentId(ctx.db, ctx.session.user.id!, input.offerId);
       const { acceptOffer } = await import('@/server/services/agent-selling');
 
-      return acceptOffer(input.offerId, ctx.session.user.id!);
+      return acceptOffer(input.offerId, sellingAgentId);
     }),
 
   /** Decline a pending offer */
   declineOffer: protectedProcedure
     .input(z.object({ offerId: z.string().cuid() }))
     .mutation(async ({ ctx, input }) => {
+      const sellingAgentId = await findOwnOfferAgentId(ctx.db, ctx.session.user.id!, input.offerId);
       const { declineOffer } = await import('@/server/services/agent-selling');
 
-      return declineOffer(input.offerId, ctx.session.user.id!);
+      return declineOffer(input.offerId, sellingAgentId);
     }),
 
   /** Get strategy metadata (available strategies + plan requirements) */

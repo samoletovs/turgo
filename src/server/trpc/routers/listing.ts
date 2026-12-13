@@ -12,6 +12,12 @@ import { incrementViewCount } from '@/server/services/view-counter';
 import { TRPCError } from '@trpc/server';
 import { cachedQuery, CACHE_KEYS, CACHE_TTL } from '@/server/services/cache';
 import { toPublicSellingAgent } from '@/server/services/selling-agent-view';
+import {
+  isPublicListingStatus,
+  pickListingFields,
+  publicListingDetailFields,
+  publicListingFields,
+} from '@/server/services/listing-view';
 import { sanitizeHtml } from '@/lib/sanitize';
 import { geocodeAddress } from '@/lib/geocode';
 
@@ -45,23 +51,31 @@ export const listingRouter = createTRPCRouter({
         },
       });
 
-      if (listing) {
-        // Increment view count (fire-and-forget via Redis-backed service)
-        const ip =
-          ctx.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? ctx.headers.get('x-real-ip');
-        const userAgent = ctx.headers.get('user-agent');
-
-        void incrementViewCount({ listingId: input.id, ip, userAgent });
-      }
-
-      // The seller sees their own agent settings; everyone else gets the public view.
       const viewerId = ctx.session?.user?.id;
-      if (!listing || (viewerId && viewerId === listing.userId)) return listing;
+      const isOwner = !!listing && !!viewerId && viewerId === listing.userId;
+      // A draft, moderated, rejected or expired listing gets the same answer as a missing one.
+      if (!listing || (!isOwner && !isPublicListingStatus(listing.status))) return null;
+
+      // Increment view count (fire-and-forget via Redis-backed service)
+      const ip =
+        ctx.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? ctx.headers.get('x-real-ip');
+      const userAgent = ctx.headers.get('user-agent');
+
+      void incrementViewCount({ listingId: input.id, ip, userAgent });
+
+      // The seller sees their own listing and agent settings; everyone else gets the public view.
+      if (isOwner) return listing;
 
       return {
-        ...listing,
+        ...pickListingFields(listing, publicListingDetailFields),
+        user: listing.user,
+        category: listing.category,
+        location: listing.location,
+        images: listing.images,
+        attributes: listing.attributes,
         sellingAgent: listing.sellingAgent && toPublicSellingAgent(listing.sellingAgent),
         boosts: listing.boosts.map(toPublicBoost),
+        _count: listing._count,
       };
     }),
 
@@ -112,7 +126,8 @@ export const listingRouter = createTRPCRouter({
         orderBy,
         skip: (page - 1) * limit,
         take: limit,
-        include: {
+        select: {
+          ...publicListingFields,
           images: { where: { isPrimary: true }, take: 1 },
           location: true,
           category: true,
@@ -303,7 +318,8 @@ export const listingRouter = createTRPCRouter({
   featured: publicProcedure
     .input(z.object({ limit: z.number().int().min(1).max(20).default(8) }))
     .query(async ({ ctx, input }) => {
-      const cacheKey = `${CACHE_KEYS.FEATURED}:${input.limit}`;
+      // A new key, so entries cached with whole listing rows are never served again.
+      const cacheKey = `${CACHE_KEYS.FEATURED}:public:${input.limit}`;
       return cachedQuery(cacheKey, CACHE_TTL.FEATURED, () => {
         const now = new Date();
         return ctx.db.listing.findMany({
@@ -313,7 +329,8 @@ export const listingRouter = createTRPCRouter({
           },
           take: input.limit,
           orderBy: { createdAt: 'desc' },
-          include: {
+          select: {
+            ...publicListingFields,
             images: { where: { isPrimary: true }, take: 1 },
             location: true,
             category: true,

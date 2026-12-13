@@ -6,6 +6,7 @@ export const userRouter = createTRPCRouter({
   me: protectedProcedure.query(async ({ ctx }) => {
     return ctx.db.user.findUnique({
       where: { id: ctx.session.user.id! },
+      omit: { passwordHash: true },
       include: {
         subscription: { include: { plan: true } },
         defaultLocation: true,
@@ -36,6 +37,7 @@ export const userRouter = createTRPCRouter({
       return ctx.db.user.update({
         where: { id: ctx.session.user.id! },
         data: input,
+        omit: { passwordHash: true },
       });
     }),
 
@@ -64,6 +66,8 @@ export const userRouter = createTRPCRouter({
   exportData: protectedProcedure.mutation(async ({ ctx }) => {
     const user = await ctx.db.user.findUnique({
       where: { id: ctx.session.user.id! },
+      // The password hash is a credential and never leaves the server.
+      omit: { passwordHash: true },
       include: {
         listings: true,
         favorites: true,

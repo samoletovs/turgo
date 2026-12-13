@@ -12,13 +12,14 @@ import { getPriceTrend, getMarketStats } from './agent-pricing';
 import type {
   OfferContext,
   SellingAgentContext,
+  SellingStrategyResult,
   ListingContext,
   BuyerOfferAck,
   SellerOfferView,
   TickAction,
   DeadlineAction,
 } from './strategies/types';
-import type { SellingStrategyId } from '@prisma/client';
+import type { Prisma, SellingStrategyId } from '@prisma/client';
 
 /** Calculate optimal starting price based on 10 factors, now enhanced with market trend data */
 export async function calculateOptimalPrice(params: {
@@ -313,13 +314,39 @@ async function buildSellingAgentContext(agentId: string): Promise<SellingAgentCo
 }
 
 /**
+ * Handle one selling agent's offers one at a time, so concurrent offers on a listing
+ * cannot race each other into the unique key described below.
+ */
+async function lockSellingAgent(tx: Prisma.TransactionClient, sellingAgentId: string) {
+  await tx.$queryRaw`SELECT 1 FROM "SellingAgent" WHERE "id" = ${sellingAgentId} FOR UPDATE`;
+}
+
+/**
+ * `Offer` keeps one row per listing, buyer and status (`one_pending_per_buyer`), so
+ * before offers move into a closed status, these buyers' older offers in that status
+ * are dropped. The agent log still records every offer.
+ */
+async function clearClosedOffers(
+  tx: Prisma.TransactionClient,
+  listingId: string,
+  buyerIds: string[],
+  status: 'SUPERSEDED' | 'REJECTED',
+) {
+  if (buyerIds.length === 0) return;
+  await tx.offer.deleteMany({ where: { listingId, buyerId: { in: buyerIds }, status } });
+}
+
+/**
  * Process an incoming offer through the selling agent's strategy.
  *
- * 1. Creates an Offer record
- * 2. Supersedes any previous PENDING offer from the same buyer
+ * In one transaction, one offer at a time per selling agent:
+ * 1. Moves any previous PENDING offer from the same buyer aside (SUPERSEDED)
+ * 2. Creates the new Offer record
  * 3. Delegates to the strategy for processing
  * 4. Updates offer status based on strategy result
  * 5. Returns a generic buyer acknowledgement (NEVER leaks price info)
+ *
+ * An offer below the minimum gets exactly the same answer as any other.
  */
 export async function processIncomingOffer(params: {
   sellingAgentId: string;
@@ -347,92 +374,113 @@ export async function processIncomingOffer(params: {
   });
   const strategyId: SellingStrategyId = agent?.sellingStrategyId ?? 'SEALED_BID';
   const strategy = getSellingStrategy(strategyId);
-
-  // Supersede any existing PENDING offer from this buyer on this listing
-  const existingPending = await db.offer.findFirst({
-    where: {
-      listingId,
-      buyerId,
-      status: 'PENDING',
-    },
-  });
-
-  // Create the new offer
   const isAboveMinimum = offerPrice >= agentCtx.listing.minimumPrice;
-  const newOffer = await db.offer.create({
-    data: {
-      listingId,
-      buyerId,
-      sellingAgentId,
-      buyingAgentId: buyingAgentId ?? null,
-      price: offerPrice,
-      status: 'PENDING',
-      isAboveMinimum,
-      message: message ?? null,
-    },
-  });
 
-  // Supersede the old offer if there was one
-  if (existingPending) {
-    await db.offer.update({
-      where: { id: existingPending.id },
+  const offerCtx = await db.$transaction(async (tx) => {
+    await lockSellingAgent(tx, sellingAgentId);
+
+    // Supersede any existing PENDING offer from this buyer on this listing. It moves
+    // aside before the new offer exists: only one PENDING offer per buyer is allowed.
+    const existingPending = await tx.offer.findFirst({
+      where: {
+        listingId,
+        buyerId,
+        status: 'PENDING',
+      },
+      select: { id: true },
+    });
+    if (existingPending) {
+      await clearClosedOffers(tx, listingId, [buyerId], 'SUPERSEDED');
+      await tx.offer.update({
+        where: { id: existingPending.id },
+        data: { status: 'SUPERSEDED' },
+      });
+    }
+
+    // Create the new offer
+    const newOffer = await tx.offer.create({
       data: {
-        status: 'SUPERSEDED',
-        supersededById: newOffer.id,
-      },
-    });
-  }
-
-  // Build offer context
-  const offerCtx: OfferContext = {
-    id: newOffer.id,
-    price: offerPrice,
-    buyerId,
-    buyingAgentId: buyingAgentId ?? null,
-    message: message ?? null,
-    createdAt: newOffer.createdAt,
-  };
-
-  // Let strategy process the offer
-  const result = await strategy.processOffer(agentCtx, offerCtx);
-
-  // Update offer based on strategy result
-  if (result.action === 'accept') {
-    await db.offer.update({
-      where: { id: newOffer.id },
-      data: { status: 'ACCEPTED', acceptedAt: new Date() },
-    });
-  } else if (result.action === 'reject_silent') {
-    await db.offer.update({
-      where: { id: newOffer.id },
-      data: { status: 'REJECTED', rejectedAt: new Date() },
-    });
-  }
-  // "pending" stays as-is
-
-  // Mark seller notified if forwarded
-  if (result.forwardToSeller) {
-    await db.offer.update({
-      where: { id: newOffer.id },
-      data: { sellerNotifiedAt: new Date() },
-    });
-  }
-
-  // Log the action
-  await db.agentAction.create({
-    data: {
-      sellingAgentId,
-      agentType: 'SELLING',
-      actionType: 'AUTO_NEGOTIATE',
-      description: result.reasoning,
-      metadata: {
-        offerId: newOffer.id,
-        offerPrice,
-        strategyId,
-        action: result.action,
+        listingId,
+        buyerId,
+        sellingAgentId,
+        buyingAgentId: buyingAgentId ?? null,
+        price: offerPrice,
+        status: 'PENDING',
         isAboveMinimum,
+        message: message ?? null,
       },
-    },
+    });
+
+    if (existingPending) {
+      await tx.offer.update({
+        where: { id: existingPending.id },
+        data: { supersededById: newOffer.id },
+      });
+    }
+
+    // Build offer context
+    const offerCtx: OfferContext = {
+      id: newOffer.id,
+      price: offerPrice,
+      buyerId,
+      buyingAgentId: buyingAgentId ?? null,
+      message: message ?? null,
+      createdAt: newOffer.createdAt,
+    };
+
+    // Let strategy process the offer. A buyer holds at most one accepted offer per
+    // listing; once they have it, a later offer is closed unseen, like any other.
+    const alreadyAccepted =
+      (await tx.offer.count({ where: { listingId, buyerId, status: 'ACCEPTED' } })) > 0;
+    const result: SellingStrategyResult = alreadyAccepted
+      ? {
+          action: 'reject_silent',
+          reasoning: `Offer €${offerPrice} closed: this buyer's earlier offer was already accepted.`,
+          forwardToSeller: false,
+        }
+      : await strategy.processOffer(agentCtx, offerCtx);
+
+    // Update offer based on strategy result
+    if (result.action === 'accept') {
+      await tx.offer.update({
+        where: { id: newOffer.id },
+        data: { status: 'ACCEPTED', acceptedAt: new Date() },
+      });
+    } else if (result.action === 'reject_silent') {
+      await clearClosedOffers(tx, listingId, [buyerId], 'REJECTED');
+      await tx.offer.update({
+        where: { id: newOffer.id },
+        data: { status: 'REJECTED', rejectedAt: new Date() },
+      });
+    }
+    // "pending" stays as-is
+
+    // Mark seller notified if forwarded
+    if (result.forwardToSeller) {
+      await tx.offer.update({
+        where: { id: newOffer.id },
+        data: { sellerNotifiedAt: new Date() },
+      });
+    }
+
+    // Log the action
+    await tx.agentAction.create({
+      data: {
+        sellingAgentId,
+        agentType: 'SELLING',
+        actionType: 'AUTO_NEGOTIATE',
+        description: result.reasoning,
+        metadata: {
+          offerId: newOffer.id,
+          offerPrice,
+          strategyId,
+          action: result.action,
+          isAboveMinimum,
+        },
+      },
+    });
+
+    return offerCtx;
   });
 
   // Return generic buyer ack — NEVER reveals price decisions
@@ -455,6 +503,7 @@ export async function getSellerOffers(sellingAgentId: string): Promise<SellerOff
   const pendingOffers = await db.offer.findMany({
     where: {
       sellingAgentId,
+      listingId: agentCtx.listing.id,
       status: 'PENDING',
       isAboveMinimum: true,
     },
@@ -474,81 +523,100 @@ export async function getSellerOffers(sellingAgentId: string): Promise<SellerOff
 }
 
 /**
- * Seller manually accepts an offer.
+ * Seller manually accepts an offer. The caller has checked that the selling agent and
+ * the offer's listing are the seller's own (see `agent.acceptOffer`).
  */
 export async function acceptOffer(
   offerId: string,
   sellingAgentId: string,
 ): Promise<{ success: boolean; error?: string }> {
-  const offer = await db.offer.findUnique({ where: { id: offerId } });
-  if (!offer || offer.sellingAgentId !== sellingAgentId) {
-    return { success: false, error: 'Offer not found' };
-  }
-  if (offer.status !== 'PENDING') {
-    return { success: false, error: 'Offer is no longer pending' };
-  }
+  return db.$transaction(async (tx) => {
+    await lockSellingAgent(tx, sellingAgentId);
 
-  // Accept this offer
-  await db.offer.update({
-    where: { id: offerId },
-    data: { status: 'ACCEPTED', acceptedAt: new Date() },
-  });
+    const offer = await tx.offer.findUnique({ where: { id: offerId } });
+    if (!offer || offer.sellingAgentId !== sellingAgentId) {
+      return { success: false, error: 'Offer not found' };
+    }
+    if (offer.status !== 'PENDING') {
+      return { success: false, error: 'Offer is no longer pending' };
+    }
 
-  // Reject all other pending offers for this listing
-  await db.offer.updateMany({
-    where: {
+    // Accept this offer
+    await tx.offer.update({
+      where: { id: offerId },
+      data: { status: 'ACCEPTED', acceptedAt: new Date() },
+    });
+
+    // Reject all other pending offers for this listing
+    const otherPending = {
       listingId: offer.listingId,
-      status: 'PENDING',
+      status: 'PENDING' as const,
       id: { not: offerId },
-    },
-    data: { status: 'REJECTED', rejectedAt: new Date() },
-  });
+    };
+    const outbid = await tx.offer.findMany({ where: otherPending, select: { buyerId: true } });
+    await clearClosedOffers(
+      tx,
+      offer.listingId,
+      outbid.map(({ buyerId }) => buyerId),
+      'REJECTED',
+    );
+    await tx.offer.updateMany({
+      where: otherPending,
+      data: { status: 'REJECTED', rejectedAt: new Date() },
+    });
 
-  // Log
-  await db.agentAction.create({
-    data: {
-      sellingAgentId,
-      agentType: 'SELLING',
-      actionType: 'AUTO_NEGOTIATE',
-      description: `Seller accepted offer €${offer.price} from buyer.`,
-      metadata: { offerId, price: offer.price, action: 'seller_accept' },
-    },
-  });
+    // Log
+    await tx.agentAction.create({
+      data: {
+        sellingAgentId,
+        agentType: 'SELLING',
+        actionType: 'AUTO_NEGOTIATE',
+        description: `Seller accepted offer €${offer.price} from buyer.`,
+        metadata: { offerId, price: offer.price, action: 'seller_accept' },
+      },
+    });
 
-  return { success: true };
+    return { success: true };
+  });
 }
 
 /**
- * Seller manually declines an offer.
+ * Seller manually declines an offer. The caller has checked that the selling agent and
+ * the offer's listing are the seller's own (see `agent.declineOffer`).
  */
 export async function declineOffer(
   offerId: string,
   sellingAgentId: string,
 ): Promise<{ success: boolean; error?: string }> {
-  const offer = await db.offer.findUnique({ where: { id: offerId } });
-  if (!offer || offer.sellingAgentId !== sellingAgentId) {
-    return { success: false, error: 'Offer not found' };
-  }
-  if (offer.status !== 'PENDING') {
-    return { success: false, error: 'Offer is no longer pending' };
-  }
+  return db.$transaction(async (tx) => {
+    await lockSellingAgent(tx, sellingAgentId);
 
-  await db.offer.update({
-    where: { id: offerId },
-    data: { status: 'REJECTED', rejectedAt: new Date() },
+    const offer = await tx.offer.findUnique({ where: { id: offerId } });
+    if (!offer || offer.sellingAgentId !== sellingAgentId) {
+      return { success: false, error: 'Offer not found' };
+    }
+    if (offer.status !== 'PENDING') {
+      return { success: false, error: 'Offer is no longer pending' };
+    }
+
+    await clearClosedOffers(tx, offer.listingId, [offer.buyerId], 'REJECTED');
+    await tx.offer.update({
+      where: { id: offerId },
+      data: { status: 'REJECTED', rejectedAt: new Date() },
+    });
+
+    await tx.agentAction.create({
+      data: {
+        sellingAgentId,
+        agentType: 'SELLING',
+        actionType: 'AUTO_NEGOTIATE',
+        description: `Seller declined offer €${offer.price}.`,
+        metadata: { offerId, price: offer.price, action: 'seller_decline' },
+      },
+    });
+
+    return { success: true };
   });
-
-  await db.agentAction.create({
-    data: {
-      sellingAgentId,
-      agentType: 'SELLING',
-      actionType: 'AUTO_NEGOTIATE',
-      description: `Seller declined offer €${offer.price}.`,
-      metadata: { offerId, price: offer.price, action: 'seller_decline' },
-    },
-  });
-
-  return { success: true };
 }
 
 /**

@@ -67,7 +67,8 @@ export const listingFilterSchema = z.object({
   minPrice: z.number().min(0).optional(),
   maxPrice: z.number().min(0).optional(),
   condition: z.enum(['NEW', 'USED', 'REFURBISHED']).optional(),
-  status: z.enum(['ACTIVE', 'SOLD', 'EXPIRED']).optional(),
+  // Public listing statuses only; sellers see their others through `myListings`.
+  status: z.enum(['ACTIVE', 'SOLD']).optional(),
   query: z.string().optional(),
   sortBy: z.enum(['newest', 'oldest', 'price_asc', 'price_desc', 'views']).default('newest'),
   page: z.number().int().min(1).default(1),

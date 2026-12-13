@@ -4,13 +4,17 @@ import { type TRPCContext, createCallerFactory } from '@/server/trpc';
 import { appRouter } from '@/server/trpc/router';
 import { mockDb } from '@/__tests__/setup';
 import { auth } from '@/lib/auth';
+import { getRedis } from '@/lib/redis';
 import { GET as trpcGet } from '@/app/api/trpc/[trpc]/route';
+import { allRowsMatching, countMatching, rowsMatching } from '@/__tests__/prisma-fake';
+import { queryOverHttp, sessionFor as signedIn } from '@/__tests__/trpc-http';
 
 // Mock the view-counter service (fire-and-forget, no DB call)
 vi.mock('@/server/services/view-counter', () => ({
   incrementViewCount: vi.fn(),
 }));
 vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
+vi.mock('@/lib/redis', () => ({ getRedis: vi.fn() }));
 
 const mockAuth = vi.mocked(auth);
 
@@ -276,5 +280,231 @@ describe('listing.getById over /api/trpc', () => {
       bestOfferPrice: 812,
     });
     expect(data.boosts[0]).toMatchObject({ stripePaymentId: 'pi_seller_payment' });
+  });
+});
+
+// ─── Public listing fields over the real /api/trpc route ────
+describe('public listing fields over /api/trpc', () => {
+  // Distinctive values, so the raw response body can be searched for them.
+  const sellerEmail = 'seller-private-inbox@example.test';
+  const aiPrice = 4321.5;
+  const secrets = ['contactEmail', sellerEmail, 'aiSuggestedPrice', String(aiPrice)];
+
+  function storedListing(id: string, status = 'ACTIVE') {
+    return {
+      id,
+      userId: 'seller-1',
+      title: `Road bike ${id}`,
+      slug: `road-bike-${id}`,
+      description: 'A light road bike in good condition.',
+      price: 1100,
+      currency: 'EUR',
+      negotiable: true,
+      condition: 'USED',
+      status,
+      managedByAgent: false,
+      viewCount: 3,
+      contactPhone: 'phone-shown-on-the-listing-page',
+      contactEmail: sellerEmail,
+      aiGeneratedDescription: true,
+      aiSuggestedPrice: aiPrice,
+      address: 'Street 1',
+      latitude: 56.95,
+      longitude: 24.1,
+      expiresAt: null,
+      createdAt: new Date('2026-12-01T00:00:00Z'),
+      updatedAt: new Date('2026-12-01T00:00:00Z'),
+      categoryId: 'cat-1',
+      locationId: null,
+      user: { id: 'seller-1', name: 'Seller', avatar: null },
+      category: { id: 'cat-1', slug: 'bikes', name: { en: 'Bikes' } },
+      location: null,
+      images: [
+        { id: 'img-1', listingId: id, url: 'https://example.test/bike.jpg', isPrimary: true },
+      ],
+      attributes: [],
+      sellingAgent: null,
+      boosts: [
+        {
+          id: `boost-${id}`,
+          listingId: id,
+          type: 'FEATURED',
+          startAt: new Date('2020-01-01T00:00:00Z'),
+          endAt: new Date('2099-01-01T00:00:00Z'),
+          stripePaymentId: null,
+          stripeEventId: null,
+        },
+      ],
+      _count: { favorites: 2 },
+    };
+  }
+
+  const listings = [
+    storedListing('clistingone00000000000001'),
+    storedListing('clistingtwo00000000000001'),
+  ];
+
+  function expectNoSellerSecrets(text: string) {
+    for (const secret of secrets) expect(text).not.toContain(secret);
+  }
+
+  beforeEach(() => {
+    mockAuth.mockResolvedValue(null);
+    mockDb.listing.findMany.mockImplementation(allRowsMatching(listings));
+    mockDb.listing.count.mockImplementation(countMatching(listings));
+    mockDb.listing.findUnique.mockImplementation(rowsMatching(listings));
+    vi.mocked(getRedis).mockResolvedValue(null);
+  });
+
+  it("does not send sellers' contact email or AI price in a listing page to anyone", async () => {
+    const { status, body, data } = await queryOverHttp('listing.list', { limit: 100 });
+
+    expect(status).toBe(200);
+    expectNoSellerSecrets(body);
+    expect(data.total).toBe(2);
+    expect(data.listings[0]).toMatchObject({
+      id: listings[0].id,
+      title: listings[0].title,
+      price: 1100,
+      images: [expect.objectContaining({ url: 'https://example.test/bike.jpg' })],
+      category: expect.objectContaining({ slug: 'bikes' }),
+      _count: { favorites: 2 },
+    });
+  });
+
+  it('caches and serves featured listings without the private fields', async () => {
+    const cache = new Map<string, string>();
+    // An entry cached before the allowlist existed must not be served again.
+    cache.set('cache:featured:8', JSON.stringify(listings));
+    vi.mocked(getRedis).mockResolvedValue({
+      get: async (key: string) => cache.get(key) ?? null,
+      set: async (key: string, value: string) => {
+        cache.set(key, value);
+        return 'OK';
+      },
+    } as unknown as Awaited<ReturnType<typeof getRedis>>);
+
+    const first = await queryOverHttp('listing.featured', { limit: 8 });
+    const fromCache = await queryOverHttp('listing.featured', { limit: 8 });
+
+    for (const response of [first, fromCache]) {
+      expect(response.status).toBe(200);
+      expectNoSellerSecrets(response.body);
+      expect(response.data).toEqual([
+        expect.objectContaining({ id: listings[0].id, title: listings[0].title }),
+        expect.objectContaining({ id: listings[1].id, title: listings[1].title }),
+      ]);
+    }
+    const written = [...cache.entries()].filter(([key]) => key !== 'cache:featured:8');
+    expect(written).toHaveLength(1);
+    expectNoSellerSecrets(written[0][1]);
+    expect(mockDb.listing.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { viewer: 'an anonymous visitor', session: null },
+    { viewer: 'a signed-in buyer', session: signedIn('buyer-1') },
+  ])("does not send a listing's private fields to $viewer", async ({ session }) => {
+    mockAuth.mockResolvedValue(session);
+
+    const { status, body, data } = await queryOverHttp('listing.getById', { id: listings[0].id });
+
+    expect(status).toBe(200);
+    expectNoSellerSecrets(body);
+    // What the listing page shows every visitor is still there.
+    expect(data).toMatchObject({
+      title: listings[0].title,
+      description: listings[0].description,
+      contactPhone: 'phone-shown-on-the-listing-page',
+      address: 'Street 1',
+      user: { id: 'seller-1', name: 'Seller', avatar: null },
+      images: [expect.objectContaining({ url: 'https://example.test/bike.jpg' })],
+      _count: { favorites: 2 },
+    });
+  });
+
+  it('still sends the seller their own private fields', async () => {
+    mockAuth.mockResolvedValue(signedIn('seller-1'));
+
+    const { status, data } = await queryOverHttp('listing.getById', { id: listings[0].id });
+
+    expect(status).toBe(200);
+    expect(data).toMatchObject({ contactEmail: sellerEmail, aiSuggestedPrice: aiPrice });
+  });
+});
+
+// ─── Listings that are not public over the real /api/trpc route ─
+describe('listings that are not public over /api/trpc', () => {
+  const listingId = 'cprivatelisting0000000001';
+
+  function listingIn(status: string) {
+    return {
+      id: listingId,
+      userId: 'seller-1',
+      title: 'Unpublished road bike',
+      status,
+      user: { id: 'seller-1', name: 'Seller', avatar: null },
+      category: { id: 'cat-1', name: { en: 'Bikes' } },
+      location: null,
+      images: [],
+      attributes: [],
+      sellingAgent: null,
+      boosts: [],
+      _count: { favorites: 0 },
+    };
+  }
+
+  function getListing() {
+    return queryOverHttp('listing.getById', { id: listingId });
+  }
+
+  it.each(
+    ['DRAFT', 'MODERATION', 'REJECTED', 'EXPIRED'].flatMap((status) => [
+      { status, viewer: 'an anonymous visitor', session: null },
+      { status, viewer: 'another user', session: signedIn('buyer-1') },
+    ]),
+  )('does not show a $status listing to $viewer', async ({ status, session }) => {
+    mockDb.listing.findUnique.mockImplementation(rowsMatching([listingIn(status)]));
+    mockAuth.mockResolvedValue(session);
+
+    const { status: httpStatus, body, data } = await getListing();
+
+    expect(httpStatus).toBe(200);
+    expect(data).toBeNull();
+    expect(body).not.toContain('Unpublished road bike');
+  });
+
+  it.each(['DRAFT', 'REJECTED', 'EXPIRED'])(
+    'still shows the seller their own %s listing',
+    async (status) => {
+      mockDb.listing.findUnique.mockImplementation(rowsMatching([listingIn(status)]));
+      mockAuth.mockResolvedValue(signedIn('seller-1'));
+
+      const { data } = await getListing();
+
+      expect(data).toMatchObject({ id: listingId, status });
+    },
+  );
+
+  it('shows a sold listing to everyone, as the listing page does', async () => {
+    mockDb.listing.findUnique.mockImplementation(rowsMatching([listingIn('SOLD')]));
+    mockAuth.mockResolvedValue(null);
+
+    const { data } = await getListing();
+
+    expect(data).toMatchObject({ id: listingId, status: 'SOLD' });
+  });
+
+  it('does not list expired listings to the public', async () => {
+    const expired = [listingIn('EXPIRED')];
+    mockDb.listing.findMany.mockImplementation(allRowsMatching(expired));
+    mockDb.listing.count.mockImplementation(countMatching(expired));
+    mockAuth.mockResolvedValue(null);
+
+    const { status, body } = await queryOverHttp('listing.list', { status: 'EXPIRED' });
+
+    expect(status).toBe(400);
+    expect(body).not.toContain('Unpublished road bike');
+    expect(mockDb.listing.findMany).not.toHaveBeenCalled();
   });
 });
