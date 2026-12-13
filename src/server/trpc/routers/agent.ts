@@ -13,7 +13,16 @@ import {
   updateAgentStatusSchema,
 } from '@/lib/validators';
 import { RATE_LIMITS } from '@/lib/constants';
-import { isPublicListingStatus } from '@/server/services/listing-view';
+import { isPublicListingStatus, publicListingFields } from '@/server/services/listing-view';
+
+/**
+ * The caller's selling agents, whose listing they get in full. Before `createSelling`
+ * checked ownership, an agent could be attached to another seller's listing; that agent
+ * is not the caller's to view.
+ */
+function ownSellingAgentWhere(userId: string): Prisma.SellingAgentWhereInput {
+  return { userId, listing: { userId } };
+}
 
 /**
  * The caller's selling agent for an offer on the caller's own listing. Same NOT_FOUND
@@ -248,9 +257,10 @@ export const agentRouter = createTRPCRouter({
 
   /** Get all my agents */
   myAgents: protectedProcedure.query(async ({ ctx }) => {
+    const userId = ctx.session.user.id!;
     const [sellingAgents, buyingAgents] = await Promise.all([
       ctx.db.sellingAgent.findMany({
-        where: { userId: ctx.session.user.id! },
+        where: ownSellingAgentWhere(userId),
         include: {
           listing: {
             include: { images: { where: { isPrimary: true }, take: 1 } },
@@ -260,12 +270,13 @@ export const agentRouter = createTRPCRouter({
         orderBy: { createdAt: 'desc' },
       }),
       ctx.db.buyingAgent.findMany({
-        where: { userId: ctx.session.user.id! },
+        where: { userId },
         include: {
           matches: {
             orderBy: { dealScore: 'desc' },
             take: 5,
-            include: { listing: { include: { images: { take: 1 } } } },
+            // Matches come from public search, so send only the public listing fields.
+            include: { listing: { select: { ...publicListingFields, images: { take: 1 } } } },
           },
           actions: { orderBy: { createdAt: 'desc' }, take: 5 },
         },
@@ -280,9 +291,10 @@ export const agentRouter = createTRPCRouter({
   getById: protectedProcedure
     .input(z.object({ id: z.string().cuid() }))
     .query(async ({ ctx, input }) => {
+      const userId = ctx.session.user.id!;
       // Try selling agent first
       const sellingAgent = await ctx.db.sellingAgent.findFirst({
-        where: { id: input.id, userId: ctx.session.user.id! },
+        where: { id: input.id, ...ownSellingAgentWhere(userId) },
         include: {
           listing: {
             include: {
@@ -300,13 +312,14 @@ export const agentRouter = createTRPCRouter({
 
       // Try buying agent
       const buyingAgent = await ctx.db.buyingAgent.findFirst({
-        where: { id: input.id, userId: ctx.session.user.id! },
+        where: { id: input.id, userId },
         include: {
           matches: {
             orderBy: { dealScore: 'desc' },
             include: {
+              // Matches come from public search, so send only the public listing fields.
               listing: {
-                include: { images: { take: 1 }, location: true },
+                select: { ...publicListingFields, images: { take: 1 }, location: true },
               },
             },
           },

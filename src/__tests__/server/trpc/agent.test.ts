@@ -6,7 +6,8 @@ import { mockDb } from '@/__tests__/setup';
 import { auth } from '@/lib/auth';
 import { GET as trpcGet, POST as trpcPost } from '@/app/api/trpc/[trpc]/route';
 import { getSellerOffers } from '@/server/services/agent-selling';
-import { rowsMatching } from '@/__tests__/prisma-fake';
+import { allRowsMatching, rowsMatching } from '@/__tests__/prisma-fake';
+import { queryOverHttp as trpcQuery, sessionFor as signedIn } from '@/__tests__/trpc-http';
 
 vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
 
@@ -629,5 +630,191 @@ describe('agent ownership over /api/trpc', () => {
     expect(status).toBe(404);
     expect(mockDb.sellingAgent.create).not.toHaveBeenCalled();
     expect(mockDb.listing.update).not.toHaveBeenCalled();
+  });
+});
+
+// ──────────────────────────────────────────────
+// Listings in agent views over the real /api/trpc route
+// ──────────────────────────────────────────────
+describe('listings in agent views over /api/trpc', () => {
+  // Distinctive values, so the raw response body can be searched for them.
+  const sellerEmail = 'seller-private-inbox@example.test';
+  const sellerAiPrice = 4321.5;
+  const ownEmail = 'my-own-inbox@example.test';
+  const ownAiPrice = 1234.5;
+
+  function storedListing(
+    id: string,
+    userId: string,
+    contactEmail: string,
+    aiSuggestedPrice: number,
+  ) {
+    return {
+      id,
+      userId,
+      title: `Road bike ${id}`,
+      slug: `road-bike-${id}`,
+      description: 'A light road bike in good condition.',
+      price: 1100,
+      currency: 'EUR',
+      negotiable: true,
+      condition: 'USED',
+      status: 'ACTIVE',
+      managedByAgent: true,
+      viewCount: 3,
+      contactPhone: null,
+      contactEmail,
+      aiGeneratedDescription: true,
+      aiSuggestedPrice,
+      address: null,
+      latitude: 56.95,
+      longitude: 24.1,
+      expiresAt: null,
+      createdAt: new Date('2026-12-01T00:00:00Z'),
+      updatedAt: new Date('2026-12-01T00:00:00Z'),
+      categoryId: 'cat-1',
+      locationId: 'loc-1',
+      location: { id: 'loc-1', name: { en: 'Riga' } },
+      images: [
+        { id: `img-${id}`, listingId: id, url: `https://example.test/${id}.jpg`, isPrimary: true },
+      ],
+      priceHistory: [
+        { id: `price-${id}`, listingId: id, price: 1100, changedAt: new Date('2026-12-01') },
+      ],
+    };
+  }
+
+  const ownListing = storedListing('cownlisting00000000000001', 'user-1', ownEmail, ownAiPrice);
+  const otherListing = storedListing(
+    'cotherlisting000000000001',
+    'seller-2',
+    sellerEmail,
+    sellerAiPrice,
+  );
+
+  const ownSellingAgent = {
+    id: 'cownsellingagent000000001',
+    userId: 'user-1',
+    listingId: ownListing.id,
+    status: 'ACTIVE',
+    currentPrice: 1100,
+    listing: ownListing,
+    actions: [],
+  };
+  // Attached to another seller's listing before createSelling checked ownership.
+  const attachedSellingAgent = {
+    ...ownSellingAgent,
+    id: 'cattachedagent00000000001',
+    listingId: otherListing.id,
+    listing: otherListing,
+  };
+  const buyingAgent = {
+    id: 'cbuyingagent0000000000001',
+    userId: 'user-1',
+    status: 'ACTIVE',
+    searchCriteria: { query: 'road bike' },
+    maxBudget: 1500,
+    matchCount: 1,
+    bestMatchScore: 87,
+    actions: [],
+    matches: [{ id: 'match-1', listingId: otherListing.id, dealScore: 87, listing: otherListing }],
+  };
+
+  function useSellingAgents(sellingAgents: Record<string, unknown>[]) {
+    mockDb.sellingAgent.findMany.mockImplementation(allRowsMatching(sellingAgents));
+    mockDb.sellingAgent.findFirst.mockImplementation(rowsMatching(sellingAgents));
+  }
+
+  function expectNoSellerSecrets(body: string) {
+    for (const secret of [sellerEmail, String(sellerAiPrice)]) expect(body).not.toContain(secret);
+  }
+
+  beforeEach(() => {
+    mockAuth.mockResolvedValue(signedIn('user-1'));
+    useSellingAgents([ownSellingAgent]);
+    mockDb.buyingAgent.findMany.mockImplementation(allRowsMatching([buyingAgent]));
+    mockDb.buyingAgent.findFirst.mockImplementation(rowsMatching([buyingAgent]));
+  });
+
+  it("does not send another seller's contact email or AI price with a buying agent", async () => {
+    const { status, body, data } = await trpcQuery('agent.myAgents');
+
+    expect(status).toBe(200);
+    expectNoSellerSecrets(body);
+    expect(data.buyingAgents[0].matches[0].listing).toMatchObject({
+      id: otherListing.id,
+      title: otherListing.title,
+      slug: otherListing.slug,
+      price: 1100,
+      images: [expect.objectContaining({ url: otherListing.images[0].url })],
+    });
+  });
+
+  it("does not send another seller's contact email or AI price with a buying agent's detail", async () => {
+    const { status, body, data } = await trpcQuery('agent.getById', { id: buyingAgent.id });
+
+    expect(status).toBe(200);
+    expectNoSellerSecrets(body);
+    expect(data).toMatchObject({ type: 'buying', agent: { id: buyingAgent.id } });
+    expect(data.agent.matches[0].listing).toMatchObject({
+      id: otherListing.id,
+      title: otherListing.title,
+      price: 1100,
+      location: otherListing.location,
+      images: [expect.objectContaining({ url: otherListing.images[0].url })],
+    });
+  });
+
+  it('still sends the seller their own listing in full with their selling agent', async () => {
+    const { status, data } = await trpcQuery('agent.myAgents');
+
+    expect(status).toBe(200);
+    expect(data.sellingAgents).toHaveLength(1);
+    expect(data.sellingAgents[0].listing).toMatchObject({
+      id: ownListing.id,
+      slug: ownListing.slug,
+      contactEmail: ownEmail,
+      aiSuggestedPrice: ownAiPrice,
+      images: [expect.objectContaining({ url: ownListing.images[0].url })],
+    });
+  });
+
+  it("still sends the seller their own listing in full with their selling agent's detail", async () => {
+    const { status, data } = await trpcQuery('agent.getById', { id: ownSellingAgent.id });
+
+    expect(status).toBe(200);
+    expect(data).toMatchObject({
+      type: 'selling',
+      agent: {
+        id: ownSellingAgent.id,
+        listing: {
+          contactEmail: ownEmail,
+          aiSuggestedPrice: ownAiPrice,
+          priceHistory: [expect.objectContaining({ price: 1100 })],
+        },
+      },
+    });
+  });
+
+  it("does not list a selling agent attached to another seller's listing", async () => {
+    useSellingAgents([ownSellingAgent, attachedSellingAgent]);
+
+    const { status, body, data } = await trpcQuery('agent.myAgents');
+
+    expect(status).toBe(200);
+    expectNoSellerSecrets(body);
+    expect(data.sellingAgents.map(({ id }: { id: string }) => id)).toEqual([ownSellingAgent.id]);
+  });
+
+  it("answers for a selling agent attached to another seller's listing as for a missing one", async () => {
+    useSellingAgents([ownSellingAgent, attachedSellingAgent]);
+
+    const attached = await trpcQuery('agent.getById', { id: attachedSellingAgent.id });
+    const missing = await trpcQuery('agent.getById', { id: 'cmissingagent000000000001' });
+
+    expectNoSellerSecrets(attached.body);
+    expect(attached.data).toBeUndefined();
+    expect(attached.status).toBe(missing.status);
+    expect(attached.body).toContain('Agent not found');
   });
 });

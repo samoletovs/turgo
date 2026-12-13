@@ -3,6 +3,7 @@ import { Link } from '@/i18n/navigation';
 import { Heart } from 'lucide-react';
 import { auth } from '@/lib/auth';
 import { db } from '@/server/db';
+import { visibleListingWhere } from '@/server/services/listing-view';
 import { ListingCard } from '@/components/listing-card';
 
 interface FavoritesPageProps {
@@ -17,8 +18,10 @@ export default async function FavoritesPage({ params }: FavoritesPageProps) {
     redirect(`/${locale}/auth/signin`);
   }
 
+  const userId = session.user.id;
   const favorites = await db.favorite.findMany({
-    where: { userId: session.user.id },
+    // A saved listing that is no longer public stays hidden until it is published again.
+    where: { userId, listing: visibleListingWhere(userId) },
     orderBy: { createdAt: 'desc' },
     include: {
       listing: {
