@@ -622,6 +622,8 @@ export const adminRouter = createTRPCRouter({
     .query(async ({ ctx, input }) => {
       return ctx.db.user.findUnique({
         where: { id: input.userId },
+        // The password hash is a credential and never leaves the server.
+        omit: { passwordHash: true },
         include: {
           warnings: { orderBy: { createdAt: 'desc' } },
           bans: { orderBy: { createdAt: 'desc' } },

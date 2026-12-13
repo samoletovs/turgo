@@ -2,6 +2,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { mockDb } from '@/__tests__/setup';
 import { createCallerFactory } from '@/server/trpc';
 import { adminRouter } from '@/server/trpc/routers/admin';
+import { auth } from '@/lib/auth';
+import { rowsMatching } from '@/__tests__/prisma-fake';
+import { queryOverHttp, sessionFor } from '@/__tests__/trpc-http';
+
+vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
 
 // Mock ioredis for admin router's cache
 vi.mock('ioredis', () => ({
@@ -505,5 +510,58 @@ describe('resolveEscalation', () => {
     });
 
     expect(result.status).toBe('RESOLVED');
+  });
+});
+
+// ──────────────────────────────────────────────────────────────
+// User detail over the real /api/trpc route
+// ──────────────────────────────────────────────────────────────
+describe('user detail over /api/trpc', () => {
+  // A distinctive value, so the raw response body can be searched for it.
+  const passwordHash = 'stored-bcrypt-hash-of-the-password';
+
+  const user = {
+    id: 'user-1',
+    email: 'user-1@example.test',
+    name: 'Ada',
+    locale: 'en',
+    passwordHash,
+    role: 'USER',
+    isBanned: true,
+    bannedUntil: null,
+    warnings: [{ id: 'warning-1', userId: 'user-1', adminId: 'admin-1', reason: 'Spam' }],
+    bans: [{ id: 'ban-1', userId: 'user-1', adminId: 'admin-1', reason: 'Spam', isActive: true }],
+    _count: { listings: 2, sentMessages: 5, reviewsGiven: 1 },
+    subscription: { id: 'sub-1', status: 'ACTIVE', plan: { id: 'plan-1', name: 'PRO' } },
+  };
+
+  beforeEach(() => {
+    mockDb.user.findUnique.mockImplementation(rowsMatching([user]));
+  });
+
+  it.each([
+    { staff: 'an admin', role: 'ADMIN' as const },
+    { staff: 'a moderator', role: 'MODERATOR' as const },
+  ])('sends $staff everything about a user except the password hash', async ({ role }) => {
+    vi.mocked(auth).mockResolvedValue(sessionFor('staff-1', role));
+
+    const { status, body, data } = await queryOverHttp('admin.userDetail', { userId: 'user-1' });
+
+    expect(status).toBe(200);
+    expect(body).not.toContain('passwordHash');
+    expect(body).not.toContain(passwordHash);
+    expect(data).toEqual({
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      locale: user.locale,
+      role: user.role,
+      isBanned: true,
+      bannedUntil: null,
+      warnings: user.warnings,
+      bans: user.bans,
+      _count: user._count,
+      subscription: user.subscription,
+    });
   });
 });
