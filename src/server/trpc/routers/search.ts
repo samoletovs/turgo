@@ -2,7 +2,6 @@ import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { createTRPCRouter, publicProcedure, protectedProcedure } from '@/server/trpc';
 import { searchSchema } from '@/lib/validators';
-import { savedSearchMatchesListing, type SearchDocument } from '@/server/services/search';
 import { searchPublicListings, suggestPublicListings } from '@/server/services/search-read';
 
 export const searchRouter = createTRPCRouter({
@@ -81,61 +80,4 @@ export const searchRouter = createTRPCRouter({
       orderBy: { createdAt: 'desc' },
     });
   }),
-
-  /** Check saved searches against a new listing (called after indexing) */
-  checkSavedSearches: protectedProcedure
-    .input(
-      z.object({
-        listing: z.object({
-          id: z.string(),
-          title: z.string(),
-          slug: z.string(),
-          description: z.string(),
-          price: z.number(),
-          currency: z.string().default('EUR'),
-          condition: z.string(),
-          status: z.string(),
-          negotiable: z.boolean().default(true),
-          categoryId: z.string(),
-          categorySlug: z.string().default(''),
-          categoryName: z.string().default(''),
-          locationSlug: z.string().default(''),
-          locationName: z.string().default(''),
-          countryCode: z.string().optional(),
-          managedByAgent: z.boolean().default(false),
-          viewCount: z.number().default(0),
-          imageCount: z.number().default(0),
-          hasImages: z.boolean().default(false),
-          createdAt: z.number(),
-        }),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      // Find all saved searches with email notifications enabled
-      const searches = await ctx.db.savedSearch.findMany({
-        where: { notifyEmail: true },
-        include: { user: { select: { email: true, name: true } } },
-      });
-
-      const matches: { userId: string; email: string; searchName: string }[] = [];
-
-      for (const search of searches) {
-        const filters = search.filters as Record<string, unknown>;
-        if (savedSearchMatchesListing(filters, input.listing as unknown as SearchDocument)) {
-          matches.push({
-            userId: search.userId,
-            email: search.user.email,
-            searchName: search.name,
-          });
-
-          // Update last notified timestamp
-          await ctx.db.savedSearch.update({
-            where: { id: search.id },
-            data: { lastNotifiedAt: new Date() },
-          });
-        }
-      }
-
-      return { matchCount: matches.length, matches };
-    }),
 });

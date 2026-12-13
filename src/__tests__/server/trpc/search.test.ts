@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Session } from 'next-auth';
 import { mockDb } from '@/__tests__/setup';
 
 // Keep the authoritative reader real; mock only external search I/O.
@@ -14,18 +15,22 @@ vi.mock('@/server/services/search-sync', () => ({
   SearchSyncError: class extends Error {},
   reportSearchFallback: vi.fn(),
 }));
+vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
 
 import {
   searchListings as meiliSearch,
   searchSuggestions as meiliSuggest,
   savedSearchMatchesListing,
 } from '@/server/services/search';
+import { auth } from '@/lib/auth';
+import { GET as trpcGet, POST as trpcPost } from '@/app/api/trpc/[trpc]/route';
 import { createCallerFactory } from '@/server/trpc';
 import { searchRouter } from '@/server/trpc/routers/search';
 
 const mockMeiliSearch = vi.mocked(meiliSearch);
 const mockMeiliSuggest = vi.mocked(meiliSuggest);
 const mockSavedSearchMatch = vi.mocked(savedSearchMatchesListing);
+const mockAuth = vi.mocked(auth);
 
 const createCaller = createCallerFactory(searchRouter);
 
@@ -407,6 +412,25 @@ describe('deleteSavedSearch', () => {
 });
 
 // ──────────────────────────────────────────────────────────────
+// updateSavedSearch
+// ──────────────────────────────────────────────────────────────
+describe('updateSavedSearch', () => {
+  it('updates only a saved search owned by the user', async () => {
+    mockDb.savedSearch.update.mockResolvedValue({ id: 'ss-1', notifyEmail: false });
+
+    await authedCaller().updateSavedSearch({
+      id: 'clxxxxxxxxxxxxxxxxxxxxxxxxx',
+      notifyEmail: false,
+    });
+
+    expect(mockDb.savedSearch.update).toHaveBeenCalledWith({
+      where: { id: 'clxxxxxxxxxxxxxxxxxxxxxxxxx', userId: 'user-1' },
+      data: { notifyEmail: false },
+    });
+  });
+});
+
+// ──────────────────────────────────────────────────────────────
 // mySavedSearches
 // ──────────────────────────────────────────────────────────────
 describe('mySavedSearches', () => {
@@ -428,10 +452,25 @@ describe('mySavedSearches', () => {
 });
 
 // ──────────────────────────────────────────────────────────────
-// checkSavedSearches
+// Saved searches over the real /api/trpc route
 // ──────────────────────────────────────────────────────────────
-describe('checkSavedSearches', () => {
-  const testListing = {
+describe('saved searches over /api/trpc', () => {
+  const ordinaryUser: Session = {
+    user: { id: 'user-1', email: 'test@test.com', role: 'USER', locale: 'en' },
+    expires: '',
+  };
+
+  const otherUsersAlert = {
+    id: 'ss-other',
+    userId: 'user-2',
+    name: 'Private alert of user 2',
+    filters: {},
+    notifyEmail: true,
+    lastNotifiedAt: null,
+    user: { email: 'user2@example.test', name: 'User Two' },
+  };
+
+  const newListing = {
     id: 'listing-1',
     title: 'Test Car',
     slug: 'test-car',
@@ -453,44 +492,49 @@ describe('checkSavedSearches', () => {
     createdAt: Date.now(),
   };
 
-  it('finds matching saved searches and notifies', async () => {
-    mockDb.savedSearch.findMany.mockResolvedValue([
-      {
-        id: 'ss-1',
-        userId: 'u-2',
-        name: 'Car search',
-        filters: { categorySlug: 'cars' },
-        user: { email: 'user@test.com', name: 'User' },
-      },
-    ]);
-    mockSavedSearchMatch.mockReturnValue(true);
+  function trpcRequest(path: string, init?: RequestInit) {
+    return new Request(`http://localhost/api/trpc/${path}`, init) as Parameters<typeof trpcPost>[0];
+  }
+
+  it("does not let an ordinary user match other users' alerts or reset them", async () => {
+    mockAuth.mockResolvedValue(ordinaryUser);
+    mockDb.savedSearch.findMany.mockResolvedValue([otherUsersAlert]);
     mockDb.savedSearch.update.mockResolvedValue({});
+    // The other user's alert matches, so any reachable matcher would disclose it.
+    mockSavedSearchMatch.mockReturnValue(true);
 
-    const result = await authedCaller().checkSavedSearches({
-      listing: testListing,
-    });
+    const response = await trpcPost(
+      trpcRequest('search.checkSavedSearches', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ json: { listing: newListing } }),
+      }),
+    );
+    const body = await response.text();
 
-    expect(result.matchCount).toBe(1);
-    expect(result.matches).toHaveLength(1);
-    expect(mockDb.savedSearch.update).toHaveBeenCalled();
+    expect(body).not.toContain(otherUsersAlert.user.email);
+    expect(body).not.toContain(otherUsersAlert.name);
+    expect(body).not.toContain(otherUsersAlert.userId);
+    expect(response.status).toBe(404);
+    expect(mockDb.savedSearch.findMany).not.toHaveBeenCalled();
+    expect(mockDb.savedSearch.update).not.toHaveBeenCalled();
+    expect(mockDb.savedSearch.updateMany).not.toHaveBeenCalled();
   });
 
-  it('returns zero matches when no saved searches match', async () => {
+  it('still serves a signed-in user their own saved searches', async () => {
+    mockAuth.mockResolvedValue(ordinaryUser);
     mockDb.savedSearch.findMany.mockResolvedValue([
-      {
-        id: 'ss-1',
-        userId: 'u-2',
-        name: 'Phone search',
-        filters: { categorySlug: 'phones' },
-        user: { email: 'user@test.com', name: 'User' },
-      },
+      { id: 'ss-own', userId: 'user-1', name: 'My cars' },
     ]);
-    mockSavedSearchMatch.mockReturnValue(false);
 
-    const result = await authedCaller().checkSavedSearches({
-      listing: testListing,
+    const response = await trpcGet(trpcRequest('search.mySavedSearches'));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      result: { data: { json: [{ id: 'ss-own', name: 'My cars' }] } },
     });
-
-    expect(result.matchCount).toBe(0);
+    expect(mockDb.savedSearch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { userId: 'user-1' } }),
+    );
   });
 });
