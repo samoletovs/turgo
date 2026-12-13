@@ -1,7 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Session } from 'next-auth';
 import { type TRPCContext, createCallerFactory } from '@/server/trpc';
 import { appRouter } from '@/server/trpc/router';
 import { mockDb } from '@/__tests__/setup';
+import { auth } from '@/lib/auth';
+import { GET as trpcGet, POST as trpcPost } from '@/app/api/trpc/[trpc]/route';
+import { translateMessageOnDemand } from '@/server/services/translation';
+
+vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
+
+const mockAuth = vi.mocked(auth);
 
 // Mock socket
 vi.mock('@/server/socket', () => ({
@@ -913,5 +921,152 @@ describe('message.react', () => {
     // zod guard rejects it, so the compile-time error here is expected.
     // @ts-expect-error - 'abc' is not a MessageReactionEmoji
     await expect(caller.message.react({ messageId: validCuid2, emoji: 'abc' })).rejects.toThrow();
+  });
+});
+
+// ──────────────────────────────────────────────
+// Conversation and translation privacy over the real /api/trpc route
+// ──────────────────────────────────────────────
+function sessionFor(userId: string): Session {
+  return {
+    user: { id: userId, email: `${userId}@example.test`, role: 'USER', locale: 'en' },
+    expires: '',
+  };
+}
+
+async function readResponse(response: Response) {
+  const body = await response.text();
+  return { status: response.status, body, data: JSON.parse(body).result?.data?.json };
+}
+
+describe('message.getConversation over /api/trpc', () => {
+  const sellingAgent = {
+    id: 'csellingagent000000000001',
+    autoRespond: true,
+    autoNegotiate: true,
+    currentPrice: 1100,
+    minimumPrice: 734.5,
+    status: 'ACTIVE',
+  };
+
+  const conversation = {
+    id: validCuid,
+    listingId: validCuid2,
+    buyerId: 'buyer-1',
+    sellerId: 'seller-1',
+    lastMessageAt: new Date('2026-12-01T10:00:00Z'),
+    createdAt: new Date('2026-12-01T09:00:00Z'),
+    listing: {
+      id: validCuid2,
+      title: 'Road bike',
+      slug: 'road-bike',
+      price: 1100,
+      currency: 'EUR',
+      negotiable: true,
+      managedByAgent: true,
+      sellingAgent,
+      images: [],
+    },
+    buyer: { id: 'buyer-1', name: 'Buyer', avatar: null },
+    seller: { id: 'seller-1', name: 'Seller', avatar: null },
+  };
+
+  function getConversationOverHttp() {
+    const input = encodeURIComponent(JSON.stringify({ json: { conversationId: validCuid } }));
+    const request = new Request(`http://localhost/api/trpc/message.getConversation?input=${input}`);
+    return trpcGet(request as Parameters<typeof trpcGet>[0]).then(readResponse);
+  }
+
+  beforeEach(() => {
+    mockDb.conversation.findUnique.mockResolvedValue(conversation);
+  });
+
+  it("does not send the seller's minimum price to the buyer", async () => {
+    mockAuth.mockResolvedValue(sessionFor('buyer-1'));
+
+    const { status, body, data } = await getConversationOverHttp();
+
+    expect(status).toBe(200);
+    expect(data.listing.sellingAgent).toEqual({
+      id: sellingAgent.id,
+      autoRespond: true,
+      autoNegotiate: true,
+      currentPrice: 1100,
+      status: 'ACTIVE',
+    });
+    expect(body).not.toContain('minimumPrice');
+    expect(body).not.toContain('734.5');
+  });
+
+  it('still sends the seller their minimum price', async () => {
+    mockAuth.mockResolvedValue(sessionFor('seller-1'));
+
+    const { status, data } = await getConversationOverHttp();
+
+    expect(status).toBe(200);
+    expect(data.listing.sellingAgent).toEqual(sellingAgent);
+  });
+});
+
+describe('message.translate over /api/trpc', () => {
+  const sellerMessage = {
+    senderId: 'seller-1',
+    requiresApproval: false,
+    approvedAt: null,
+    conversation: { buyerId: 'buyer-1', sellerId: 'seller-1' },
+  };
+  // A buying agent's draft that the buyer has not approved yet.
+  const buyerDraft = { ...sellerMessage, senderId: 'buyer-1', requiresApproval: true };
+
+  function translateOverHttp() {
+    const request = new Request('http://localhost/api/trpc/message.translate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ json: { messageId: validCuid3, targetLocale: 'lv' } }),
+    });
+    return trpcPost(request as Parameters<typeof trpcPost>[0]).then(readResponse);
+  }
+
+  it('does not translate a message for someone outside the conversation', async () => {
+    mockAuth.mockResolvedValue(sessionFor('outsider-1'));
+    mockDb.message.findUnique.mockResolvedValue(sellerMessage);
+
+    const { status, body } = await translateOverHttp();
+
+    expect(status).toBe(404);
+    expect(body).not.toContain('Translated text');
+    expect(translateMessageOnDemand).not.toHaveBeenCalled();
+  });
+
+  it("does not translate the other side's unapproved agent draft", async () => {
+    mockAuth.mockResolvedValue(sessionFor('seller-1'));
+    mockDb.message.findUnique.mockResolvedValue(buyerDraft);
+
+    const { status, body } = await translateOverHttp();
+
+    expect(status).toBe(404);
+    expect(body).not.toContain('Translated text');
+    expect(translateMessageOnDemand).not.toHaveBeenCalled();
+  });
+
+  it('translates a message for a participant', async () => {
+    mockAuth.mockResolvedValue(sessionFor('buyer-1'));
+    mockDb.message.findUnique.mockResolvedValue(sellerMessage);
+
+    const { status, data } = await translateOverHttp();
+
+    expect(status).toBe(200);
+    expect(data).toEqual({ translation: 'Translated text', locale: 'lv' });
+    expect(translateMessageOnDemand).toHaveBeenCalledWith(validCuid3, 'lv');
+  });
+
+  it('lets the sender translate their own unapproved draft', async () => {
+    mockAuth.mockResolvedValue(sessionFor('buyer-1'));
+    mockDb.message.findUnique.mockResolvedValue(buyerDraft);
+
+    const { status, data } = await translateOverHttp();
+
+    expect(status).toBe(200);
+    expect(data).toEqual({ translation: 'Translated text', locale: 'lv' });
   });
 });

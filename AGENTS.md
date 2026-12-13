@@ -83,6 +83,10 @@ src/
   `services/search-sync.ts`; do not return raw index documents or bypass the
   authoritative public-record checks. Operator backfill uses
   `node .\scripts\bootstrap-search.mjs --sync` with inherited credentials.
+- Before reading another user's agent, offer or message by ID, check ownership
+  (`{ id, userId: ctx.session.user.id }`) or conversation participation, and answer
+  `NOT_FOUND` otherwise. Send selling-agent data to anyone but the seller only through
+  `toPublicSellingAgent` in `services/selling-agent-view.ts`.
 
 ## When implementing an issue
 

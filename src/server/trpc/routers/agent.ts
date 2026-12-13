@@ -32,10 +32,21 @@ export const agentRouter = createTRPCRouter({
         });
       }
 
+      // An agent may only be attached to the caller's own listing.
+      const listing = input.listingId
+        ? await ctx.db.listing.findFirst({
+            where: { id: input.listingId, userId: ctx.session.user.id! },
+            select: { id: true },
+          })
+        : null;
+      if (!listing) {
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'Listing not found' });
+      }
+
       const agent = await ctx.db.sellingAgent.create({
         data: {
           userId: ctx.session.user.id!,
-          listingId: input.listingId!,
+          listingId: listing.id,
           urgency: input.urgency,
           startingPrice: input.startingPrice,
           minimumPrice: input.minimumPrice,
@@ -52,7 +63,7 @@ export const agentRouter = createTRPCRouter({
 
       // Mark listing as agent-managed
       await ctx.db.listing.update({
-        where: { id: input.listingId! },
+        where: { id: listing.id },
         data: { managedByAgent: true },
       });
 
@@ -289,6 +300,22 @@ export const agentRouter = createTRPCRouter({
       }),
     )
     .query(async ({ ctx, input }) => {
+      const userId = ctx.session.user.id!;
+      const [sellingAgent, buyingAgent] = await Promise.all([
+        ctx.db.sellingAgent.findFirst({
+          where: { id: input.agentId, userId },
+          select: { id: true },
+        }),
+        ctx.db.buyingAgent.findFirst({
+          where: { id: input.agentId, userId },
+          select: { id: true },
+        }),
+      ]);
+      // Same answer for someone else's agent and a missing one, so IDs reveal nothing.
+      if (!sellingAgent && !buyingAgent) {
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'Agent not found' });
+      }
+
       const actions = await ctx.db.agentAction.findMany({
         where: {
           OR: [{ sellingAgentId: input.agentId }, { buyingAgentId: input.agentId }],
@@ -370,9 +397,15 @@ export const agentRouter = createTRPCRouter({
       }),
     )
     .query(async ({ ctx, input }) => {
+      const agent = await ctx.db.sellingAgent.findFirst({
+        where: { id: input.agentId, userId: ctx.session.user.id! },
+        select: { id: true },
+      });
+      if (!agent) throw new TRPCError({ code: 'NOT_FOUND', message: 'Agent not found' });
+
       const { getSellerOffers } = await import('@/server/services/agent-selling');
 
-      return getSellerOffers(input.agentId);
+      return getSellerOffers(agent.id);
     }),
 
   /** Accept a pending offer */

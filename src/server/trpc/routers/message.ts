@@ -24,6 +24,7 @@ import {
   detectLanguage,
 } from '@/server/services/translation';
 import { notifyNewMessage, notifyNegotiationEvent } from '@/server/services/notification';
+import { toPublicSellingAgent } from '@/server/services/selling-agent-view';
 import type { Locale } from '@/lib/constants';
 
 async function authorizeMessageSend(
@@ -344,7 +345,29 @@ export const messageRouter = createTRPCRouter({
         targetLocale: z.enum(['en', 'lv', 'ru', 'lt', 'et']),
       }),
     )
-    .mutation(async ({ ctx: _ctx, input }) => {
+    .mutation(async ({ ctx, input }) => {
+      const userId = ctx.session.user.id;
+      const message = await ctx.db.message.findUnique({
+        where: { id: input.messageId },
+        select: {
+          senderId: true,
+          requiresApproval: true,
+          approvedAt: true,
+          conversation: { select: { buyerId: true, sellerId: true } },
+        },
+      });
+
+      // Translate only what getMessages would show the caller: a message in one of
+      // their conversations that is not someone else's unapproved agent draft.
+      const canRead =
+        !!message &&
+        (message.conversation.buyerId === userId || message.conversation.sellerId === userId) &&
+        (!message.requiresApproval || message.approvedAt !== null || message.senderId === userId);
+
+      if (!canRead) {
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'Message not found' });
+      }
+
       const translation = await translateMessageOnDemand(
         input.messageId,
         input.targetLocale as Locale,
@@ -507,7 +530,17 @@ export const messageRouter = createTRPCRouter({
         throw new Error('Unauthorized');
       }
 
-      return conversation;
+      // Only the seller sees their agent's minimum price.
+      if (conversation.sellerId === ctx.session.user.id) return conversation;
+
+      const { sellingAgent } = conversation.listing;
+      return {
+        ...conversation,
+        listing: {
+          ...conversation.listing,
+          sellingAgent: sellingAgent && toPublicSellingAgent(sellingAgent),
+        },
+      };
     }),
 
   /** Mark messages in a conversation as read and notify sender via socket */
