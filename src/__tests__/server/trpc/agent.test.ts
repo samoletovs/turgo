@@ -1,7 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Session } from 'next-auth';
 import { type TRPCContext, createCallerFactory } from '@/server/trpc';
 import { appRouter } from '@/server/trpc/router';
 import { mockDb } from '@/__tests__/setup';
+import { auth } from '@/lib/auth';
+import { GET as trpcGet, POST as trpcPost } from '@/app/api/trpc/[trpc]/route';
+import { getSellerOffers } from '@/server/services/agent-selling';
+
+vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
+
+const mockAuth = vi.mocked(auth);
 
 // Mock agent-selling service (dynamic import used by handleOffer / getDailySummary)
 vi.mock('@/server/services/agent-selling', () => ({
@@ -29,6 +37,7 @@ vi.mock('@/server/services/agent-selling', () => ({
       changePercent: -10,
     },
   }),
+  getSellerOffers: vi.fn(),
 }));
 
 // ─── Helpers ────────────────────────────────────────────────
@@ -85,6 +94,7 @@ describe('agent.createSelling', () => {
       id: 'user-1',
       subscription: { plan: { maxSellingAgents: 5 } },
     });
+    mockDb.listing.findFirst.mockResolvedValue({ id: validCuid });
     mockDb.sellingAgent.create.mockResolvedValue({
       id: 'sa-1',
       ...validInput,
@@ -448,5 +458,177 @@ describe('agent.getDailySummary', () => {
     await expect(caller.agent.getDailySummary({ agentId: validCuid })).rejects.toThrow(
       /UNAUTHORIZED/,
     );
+  });
+});
+
+// ──────────────────────────────────────────────
+// Agent ownership over the real /api/trpc route
+// ──────────────────────────────────────────────
+describe('agent ownership over /api/trpc', () => {
+  const sellingAgentId = 'csellingagent000000000001';
+  const buyingAgentId = 'cbuyingagent0000000000001';
+  const sellerListingId = 'csellerlisting00000000001';
+
+  const sellingAgents = [{ id: sellingAgentId, userId: 'seller-1' }];
+  const buyingAgents = [{ id: buyingAgentId, userId: 'buyer-1' }];
+  const listings = [{ id: sellerListingId, userId: 'seller-1' }];
+
+  // A sealed-bid log entry records the seller's minimum price.
+  const sellerActions = [
+    {
+      id: 'action-1',
+      sellingAgentId,
+      buyingAgentId: null,
+      agentType: 'SELLING',
+      actionType: 'AUTO_NEGOTIATE',
+      description: 'Offer €700 is below minimum €7341. Silently rejected.',
+      metadata: { offerPrice: 700 },
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+    },
+  ];
+  const buyerActions = [
+    {
+      id: 'action-2',
+      sellingAgentId: null,
+      buyingAgentId,
+      agentType: 'BUYING',
+      actionType: 'LISTING_CREATED',
+      description: 'Buying agent started — budget €900',
+      metadata: null,
+      createdAt: new Date('2026-12-01T11:00:00Z'),
+    },
+  ];
+  const sellerOffers = [
+    {
+      offerId: 'offer-1',
+      price: 6123,
+      isAboveMinimum: true,
+      createdAt: new Date('2026-12-01T12:00:00Z'),
+      expiresAt: null,
+      status: 'PENDING' as const,
+      buyerLabel: 'Buyer #1',
+    },
+  ];
+
+  function sessionFor(userId: string): Session {
+    return {
+      user: { id: userId, email: `${userId}@example.test`, role: 'USER', locale: 'en' },
+      expires: '',
+    };
+  }
+
+  /** Answer findFirst({ where }) like the database: only a row that matches every condition. */
+  function rowsMatching(rows: Record<string, unknown>[]) {
+    return async ({ where }: { where: Record<string, unknown> }) =>
+      rows.find((row) => Object.entries(where).every(([key, value]) => row[key] === value)) ?? null;
+  }
+
+  async function readResponse(response: Response) {
+    const body = await response.text();
+    return { status: response.status, body, data: JSON.parse(body).result?.data?.json };
+  }
+
+  function queryOverHttp(path: string, input: unknown) {
+    const query = encodeURIComponent(JSON.stringify({ json: input }));
+    const request = new Request(`http://localhost/api/trpc/${path}?input=${query}`);
+    return trpcGet(request as Parameters<typeof trpcGet>[0]).then(readResponse);
+  }
+
+  function mutateOverHttp(path: string, input: unknown) {
+    const request = new Request(`http://localhost/api/trpc/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ json: input }),
+    });
+    return trpcPost(request as Parameters<typeof trpcPost>[0]).then(readResponse);
+  }
+
+  beforeEach(() => {
+    mockDb.sellingAgent.findFirst.mockImplementation(rowsMatching(sellingAgents));
+    mockDb.buyingAgent.findFirst.mockImplementation(rowsMatching(buyingAgents));
+    mockDb.listing.findFirst.mockImplementation(rowsMatching(listings));
+    mockDb.agentAction.findMany.mockResolvedValue(sellerActions);
+    vi.mocked(getSellerOffers).mockResolvedValue(sellerOffers);
+  });
+
+  it("does not show a selling agent's activity log to another user", async () => {
+    mockAuth.mockResolvedValue(sessionFor('buyer-1'));
+
+    const { status, body } = await queryOverHttp('agent.getActions', {
+      agentId: sellingAgentId,
+      limit: 20,
+    });
+
+    expect(status).toBe(404);
+    expect(body).not.toContain('7341');
+    expect(mockDb.agentAction.findMany).not.toHaveBeenCalled();
+  });
+
+  it('shows the seller their own agent activity log', async () => {
+    mockAuth.mockResolvedValue(sessionFor('seller-1'));
+
+    const { status, data } = await queryOverHttp('agent.getActions', {
+      agentId: sellingAgentId,
+      limit: 20,
+    });
+
+    expect(status).toBe(200);
+    expect(data.actions).toEqual([expect.objectContaining({ id: 'action-1' })]);
+  });
+
+  it('shows the buyer their own buying agent activity log', async () => {
+    mockAuth.mockResolvedValue(sessionFor('buyer-1'));
+    mockDb.agentAction.findMany.mockResolvedValue(buyerActions);
+
+    const { status, data } = await queryOverHttp('agent.getActions', {
+      agentId: buyingAgentId,
+      limit: 20,
+    });
+
+    expect(status).toBe(200);
+    expect(data.actions).toEqual([expect.objectContaining({ id: 'action-2' })]);
+  });
+
+  it("does not show a selling agent's offers to another user", async () => {
+    mockAuth.mockResolvedValue(sessionFor('buyer-1'));
+
+    const { status, body } = await queryOverHttp('agent.listOffers', { agentId: sellingAgentId });
+
+    expect(status).toBe(404);
+    expect(body).not.toContain('6123');
+    expect(getSellerOffers).not.toHaveBeenCalled();
+  });
+
+  it('shows the seller the offers on their own agent', async () => {
+    mockAuth.mockResolvedValue(sessionFor('seller-1'));
+
+    const { status, data } = await queryOverHttp('agent.listOffers', { agentId: sellingAgentId });
+
+    expect(status).toBe(200);
+    expect(data).toEqual([expect.objectContaining({ offerId: 'offer-1', price: 6123 })]);
+    expect(getSellerOffers).toHaveBeenCalledWith(sellingAgentId);
+  });
+
+  it("does not attach a selling agent to another user's listing", async () => {
+    mockAuth.mockResolvedValue(sessionFor('intruder-1'));
+    mockDb.sellingAgent.count.mockResolvedValue(0);
+    mockDb.user.findUnique.mockResolvedValue({
+      id: 'intruder-1',
+      subscription: { plan: { maxSellingAgents: 5 } },
+    });
+    mockDb.sellingAgent.create.mockResolvedValue({ id: 'cintruderagent00000000001' });
+    mockDb.listing.update.mockResolvedValue({});
+    mockDb.agentAction.create.mockResolvedValue({});
+
+    const { status } = await mutateOverHttp('agent.createSelling', {
+      listingId: sellerListingId,
+      urgency: 'ONE_DAY',
+      startingPrice: 1000,
+      minimumPrice: 10,
+    });
+
+    expect(status).toBe(404);
+    expect(mockDb.sellingAgent.create).not.toHaveBeenCalled();
+    expect(mockDb.listing.update).not.toHaveBeenCalled();
   });
 });

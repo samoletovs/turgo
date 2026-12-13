@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import type { ListingBoost, Prisma } from '@prisma/client';
 import {
   createTRPCRouter,
   publicProcedure,
@@ -11,8 +11,20 @@ import { RATE_LIMITS, URGENCY_HOURS } from '@/lib/constants';
 import { incrementViewCount } from '@/server/services/view-counter';
 import { TRPCError } from '@trpc/server';
 import { cachedQuery, CACHE_KEYS, CACHE_TTL } from '@/server/services/cache';
+import { toPublicSellingAgent } from '@/server/services/selling-agent-view';
 import { sanitizeHtml } from '@/lib/sanitize';
 import { geocodeAddress } from '@/lib/geocode';
+
+/** Boost fields anyone may see. The Stripe payment references stay with the seller. */
+function toPublicBoost(boost: ListingBoost) {
+  return {
+    id: boost.id,
+    listingId: boost.listingId,
+    type: boost.type,
+    startAt: boost.startAt,
+    endAt: boost.endAt,
+  };
+}
 
 export const listingRouter = createTRPCRouter({
   /** Get a single listing by ID */
@@ -42,7 +54,15 @@ export const listingRouter = createTRPCRouter({
         void incrementViewCount({ listingId: input.id, ip, userAgent });
       }
 
-      return listing;
+      // The seller sees their own agent settings; everyone else gets the public view.
+      const viewerId = ctx.session?.user?.id;
+      if (!listing || (viewerId && viewerId === listing.userId)) return listing;
+
+      return {
+        ...listing,
+        sellingAgent: listing.sellingAgent && toPublicSellingAgent(listing.sellingAgent),
+        boosts: listing.boosts.map(toPublicBoost),
+      };
     }),
 
   /** List listings with filters */
