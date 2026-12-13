@@ -2,16 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from '@/server/db';
 import { createCallerFactory } from '@/server/trpc';
 import { aiRouter } from '@/server/trpc/routers/ai';
+import { auth } from '@/lib/auth';
+import { queryOverHttp, sessionFor } from '@/__tests__/trpc-http';
+
+vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
 
 const createCaller = createCallerFactory(aiRouter);
 const fetchMock = vi.fn<typeof fetch>();
 
-function caller(authenticated = true) {
+function caller(role: 'ADMIN' | 'USER' | null = 'ADMIN') {
   return createCaller({
     db,
-    session: authenticated
+    session: role
       ? {
-          user: { id: 'test-user', email: 'test@example.test', role: 'USER', locale: 'en' },
+          user: { id: 'test-user', email: 'test@example.test', role, locale: 'en' },
           expires: '',
         }
       : null,
@@ -63,8 +67,30 @@ describe('Azure AI diagnostics', () => {
   );
 
   it('still requires authentication before making an inference call', async () => {
-    await expect(caller(false).diagnosticStatus()).rejects.toThrow();
+    await expect(caller(null).diagnosticStatus()).rejects.toThrow();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not let a signed-in user who is not staff make the paid call over HTTP', async () => {
+    vi.mocked(auth).mockResolvedValue(sessionFor('test-user', 'USER'));
+
+    const { status, body } = await queryOverHttp('ai.diagnosticStatus');
+
+    expect(status).toBe(403);
+    expect(body).not.toContain('azureConfig');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('runs the diagnostic for an admin over HTTP', async () => {
+    vi.mocked(auth).mockResolvedValue(sessionFor('admin-1', 'ADMIN'));
+    fetchMock.mockResolvedValue(
+      Response.json({ choices: [{ message: { content: 'OK' } }], model: 'existing-model' }),
+    );
+
+    const { status, data } = await queryOverHttp('ai.diagnosticStatus');
+
+    expect(status).toBe(200);
+    expect(data).toMatchObject({ azureStatus: 'connected', azureResponse: 'OK' });
   });
 
   it('reports an upstream error rather than claiming connectivity', async () => {

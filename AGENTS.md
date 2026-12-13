@@ -87,6 +87,10 @@ src/
   (`{ id, userId: ctx.session.user.id }`) or conversation participation, and answer
   `NOT_FOUND` otherwise. Send selling-agent data to anyone but the seller only through
   `toPublicSellingAgent` in `services/selling-agent-view.ts`.
+- Send listing rows to anyone but the seller only through the allowlists in
+  `services/listing-view.ts`, and show a listing that is not `ACTIVE` or `SOLD` only to
+  its seller (`visibleListingWhere`). `Offer` allows one row per listing, buyer and
+  status, so change offer statuses only through `services/agent-selling.ts`.
 
 ## When implementing an issue
 

@@ -6,6 +6,7 @@ import { mockDb } from '@/__tests__/setup';
 import { auth } from '@/lib/auth';
 import { GET as trpcGet, POST as trpcPost } from '@/app/api/trpc/[trpc]/route';
 import { getSellerOffers } from '@/server/services/agent-selling';
+import { rowsMatching } from '@/__tests__/prisma-fake';
 
 vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
 
@@ -364,6 +365,10 @@ describe('agent.submitOffer', () => {
   };
 
   it('submits an offer and returns a BuyerOfferAck', async () => {
+    mockDb.sellingAgent.findFirst.mockResolvedValue({
+      userId: 'seller-1',
+      listing: { userId: 'seller-1', status: 'ACTIVE' },
+    });
     mockDb.sellingAgent.findUnique.mockResolvedValue({
       id: 'sa-1',
       sellingStrategyId: 'SEALED_BID',
@@ -515,12 +520,6 @@ describe('agent ownership over /api/trpc', () => {
       user: { id: userId, email: `${userId}@example.test`, role: 'USER', locale: 'en' },
       expires: '',
     };
-  }
-
-  /** Answer findFirst({ where }) like the database: only a row that matches every condition. */
-  function rowsMatching(rows: Record<string, unknown>[]) {
-    return async ({ where }: { where: Record<string, unknown> }) =>
-      rows.find((row) => Object.entries(where).every(([key, value]) => row[key] === value)) ?? null;
   }
 
   async function readResponse(response: Response) {

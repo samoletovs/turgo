@@ -1,4 +1,9 @@
-import { createTRPCRouter, protectedProcedure, tieredProcedure } from '@/server/trpc';
+import {
+  adminProcedure,
+  createTRPCRouter,
+  protectedProcedure,
+  tieredProcedure,
+} from '@/server/trpc';
 import { conciergeMessageSchema } from '@/lib/validators';
 import { z } from 'zod';
 import {
@@ -207,8 +212,11 @@ Respond in JSON: {"suggestedPrice": number, "reasoning": "string", "confidence":
     return getAiProviderInfo(tier);
   }),
 
-  /** Diagnostic status — checks AI provider connectivity (Azure OpenAI etc.) */
-  diagnosticStatus: protectedProcedure.query(async () => {
+  /**
+   * Diagnostic status — checks AI provider connectivity (Azure OpenAI etc.).
+   * Staff only: it makes a paid inference call and returns the upstream error text.
+   */
+  diagnosticStatus: adminProcedure.query(async () => {
     const providerInfo = getAiProviderInfo();
 
     const azureConfig = {
