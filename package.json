@@ -26,6 +26,7 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "prisma db seed",
     "db:studio": "prisma studio",
+    "postinstall": "prisma generate",
     "prepare": "cd .. && husky"
   },
   "lint-staged": {
