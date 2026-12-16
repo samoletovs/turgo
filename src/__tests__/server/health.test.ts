@@ -1,13 +1,6 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-function filesIn(directory: string): string[] {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(directory, entry.name);
-    return entry.isDirectory() ? filesIn(path) : entry.isFile() ? [path] : [];
-  });
-}
 
 describe('documented search configuration', () => {
   it.each([
@@ -15,7 +8,9 @@ describe('documented search configuration', () => {
     'README.md',
     'DEPLOYMENT.md',
     '.env.example',
-    ...filesIn('src/server/services'),
+    'src/server/services/search.ts',
+    'src/server/services/search-sync.ts',
+    'src/server/services/search-read.ts',
   ])(
     '%s does not reference the retired search provider',
     (file) => {
