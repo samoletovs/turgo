@@ -1,9 +1,22 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+function filesIn(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    return entry.isDirectory() ? filesIn(path) : entry.isFile() ? [path] : [];
+  });
+}
+
 describe('documented search configuration', () => {
-  it.each(['project.yaml', 'README.md', 'DEPLOYMENT.md', '.env.example'])(
+  it.each([
+    'project.yaml',
+    'README.md',
+    'DEPLOYMENT.md',
+    '.env.example',
+    ...filesIn('src/server/services'),
+  ])(
     '%s does not reference the retired search provider',
     (file) => {
       expect(readFileSync(resolve(process.cwd(), file), 'utf8')).not.toMatch(/meilisearch/i);
