@@ -1,4 +1,15 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+describe('documented search configuration', () => {
+  it.each(['project.yaml', 'README.md', 'DEPLOYMENT.md', '.env.example'])(
+    '%s does not reference the retired search provider',
+    (file) => {
+      expect(readFileSync(resolve(process.cwd(), file), 'utf8')).not.toMatch(/meilisearch/i);
+    },
+  );
+});
 
 const mocks = vi.hoisted(() => ({
   queryDatabase: vi.fn(),

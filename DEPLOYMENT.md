@@ -1,8 +1,8 @@
 # Deployment — Azure Container Apps
 
 Turgo runs as the `turgo` container in Container App `turgo`, resource group
-`rg-turgo`. The app also runs `redis-sidecar`; search is **Azure AI Search**, not
-Meilisearch. PostgreSQL and Blob Storage are separate dependencies.
+`rg-turgo`. The app also runs `redis-sidecar`; search uses **Azure AI Search**.
+PostgreSQL and Blob Storage are separate dependencies.
 
 ## Preserve the existing application
 
