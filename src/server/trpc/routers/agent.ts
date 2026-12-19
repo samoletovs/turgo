@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { TRPCError } from '@trpc/server';
-import type { Prisma } from '@prisma/client';
+import type { ListingStatus, Prisma } from '@prisma/client';
 import {
   type TRPCContext,
   createTRPCRouter,
@@ -26,6 +26,18 @@ import {
  */
 function ownSellingAgentWhere(userId: string): Prisma.SellingAgentWhereInput {
   return { userId, listing: { userId } };
+}
+
+function visibleBuyingMatches<T extends { listing: { userId: string; status: ListingStatus } }>(
+  matches: T[],
+  userId: string,
+) {
+  return matches
+    .filter(({ listing }) => listing.userId === userId || isPublicListingStatus(listing.status))
+    .map(({ listing, ...match }) => {
+      const { userId: _userId, ...publicListing } = listing;
+      return { ...match, listing: publicListing };
+    });
 }
 
 /**
@@ -281,7 +293,9 @@ export const agentRouter = createTRPCRouter({
             orderBy: { dealScore: 'desc' },
             take: 5,
             // Matches come from public search, so send only the public listing fields.
-            include: { listing: { select: { ...publicListingFields, images: { take: 1 } } } },
+            include: {
+              listing: { select: { ...publicListingFields, userId: true, images: { take: 1 } } },
+            },
           },
           actions: { orderBy: { createdAt: 'desc' }, take: 5 },
         },
@@ -289,7 +303,13 @@ export const agentRouter = createTRPCRouter({
       }),
     ]);
 
-    return { sellingAgents, buyingAgents };
+    return {
+      sellingAgents,
+      buyingAgents: buyingAgents.map((agent) => ({
+        ...agent,
+        matches: visibleBuyingMatches(agent.matches, userId),
+      })),
+    };
   }),
 
   /** Get agent detail by ID */
@@ -325,7 +345,7 @@ export const agentRouter = createTRPCRouter({
             include: {
               // Matches come from public search, so send only the public listing fields.
               listing: {
-                select: { ...publicListingFields, images: { take: 1 }, location: true },
+                select: { ...publicListingFields, userId: true, images: { take: 1 }, location: true },
               },
             },
           },
@@ -334,7 +354,10 @@ export const agentRouter = createTRPCRouter({
       });
 
       if (buyingAgent) {
-        return { type: 'buying' as const, agent: buyingAgent };
+        return {
+          type: 'buying' as const,
+          agent: { ...buyingAgent, matches: visibleBuyingMatches(buyingAgent.matches, userId) },
+        };
       }
 
       throw new Error('Agent not found');

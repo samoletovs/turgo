@@ -808,6 +808,47 @@ describe('listings in agent views over /api/trpc', () => {
     },
   );
 
+  it.each(['agent.myAgents', 'agent.getById'])(
+    'does not return hidden matches from an unfiltered database result through %s',
+    async (path) => {
+      const listings = [
+        { id: 'active', status: 'ACTIVE', userId: 'seller-2' },
+        { id: 'sold', status: 'SOLD', userId: 'seller-2' },
+        { id: 'draft', status: 'DRAFT', userId: 'seller-2' },
+        { id: 'moderation', status: 'MODERATION', userId: 'seller-2' },
+        { id: 'rejected', status: 'REJECTED', userId: 'seller-2' },
+        { id: 'expired', status: 'EXPIRED', userId: 'seller-2' },
+        { id: 'own-draft', status: 'DRAFT', userId: 'user-1' },
+      ];
+      const unfilteredAgent = {
+        ...buyingAgent,
+        matches: listings.map((listing) => ({
+          id: listing.id,
+          listingId: listing.id,
+          dealScore: 87,
+          listing: { ...listing, title: `Title ${listing.id}`, price: 1100, images: [] },
+        })),
+      };
+      mockDb.buyingAgent.findMany.mockResolvedValue([unfilteredAgent]);
+      mockDb.buyingAgent.findFirst.mockResolvedValue(unfilteredAgent);
+
+      const { status, body, data } = await trpcQuery(
+        path,
+        path === 'agent.getById' ? { id: buyingAgent.id } : undefined,
+      );
+
+      expect(status).toBe(200);
+      const matches = path === 'agent.myAgents' ? data.buyingAgents[0].matches : data.agent.matches;
+      expect(matches.map(({ id }: { id: string }) => id)).toEqual(['active', 'sold', 'own-draft']);
+      for (const match of matches) expect(match.listing).not.toHaveProperty('userId');
+      for (const id of ['draft', 'moderation', 'rejected', 'expired']) {
+        expect(body).not.toContain(`Title ${id}"`);
+      }
+      const query = path === 'agent.myAgents' ? mockDb.buyingAgent.findMany : mockDb.buyingAgent.findFirst;
+      expect(query.mock.calls[0][0].include.matches.include.listing.select.userId).toBe(true);
+    },
+  );
+
   it('still sends the seller their own listing in full with their selling agent', async () => {
     const { status, data } = await trpcQuery('agent.myAgents');
 
