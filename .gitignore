@@ -62,3 +62,10 @@ test-results/
 .vscode/
 .idea/
 Thumbs.db
+
+# Added by autopilot
+node_modules/
+.env
+dist/
+*.png
+screenshots/
