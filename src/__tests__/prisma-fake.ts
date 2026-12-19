@@ -77,7 +77,15 @@ export function matchesWhere(row: Row, where: Where = {}): boolean {
 
 function projectRelation(value: unknown, args: unknown): unknown {
   if (args === true || !isPlainObject(args)) return value;
-  if (Array.isArray(value)) return value.map((item) => projectRow(item as Row, args));
+  if (Array.isArray(value)) {
+    const queryArgs = args as QueryArgs;
+    const rows = value.filter(
+      (item) => !queryArgs.where || matchesWhere(item as Row, queryArgs.where),
+    );
+    const limitedRows =
+      queryArgs.take === undefined ? rows : rows.slice(0, queryArgs.take);
+    return limitedRows.map((item) => projectRow(item as Row, args));
+  }
   return isPlainObject(value) ? projectRow(value, args) : value;
 }
 

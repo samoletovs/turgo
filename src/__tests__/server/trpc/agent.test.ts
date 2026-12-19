@@ -6,7 +6,7 @@ import { mockDb } from '@/__tests__/setup';
 import { auth } from '@/lib/auth';
 import { GET as trpcGet, POST as trpcPost } from '@/app/api/trpc/[trpc]/route';
 import { getSellerOffers } from '@/server/services/agent-selling';
-import { allRowsMatching, matchesWhere, projectRow, rowsMatching } from '@/__tests__/prisma-fake';
+import { allRowsMatching, rowsMatching } from '@/__tests__/prisma-fake';
 import { queryOverHttp as trpcQuery, sessionFor as signedIn } from '@/__tests__/trpc-http';
 
 vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
@@ -769,27 +769,25 @@ describe('listings in agent views over /api/trpc', () => {
     'returns only visible matched listings through %s',
     async (path) => {
       const listings = [
-        { ...otherListing, id: 'active', status: 'ACTIVE' },
-        { ...otherListing, id: 'sold', status: 'SOLD' },
-        { ...otherListing, id: 'draft', status: 'DRAFT' },
-        { ...otherListing, id: 'moderation', status: 'MODERATION' },
-        { ...otherListing, id: 'rejected', status: 'REJECTED' },
-        { ...otherListing, id: 'expired', status: 'EXPIRED' },
-        { ...ownListing, id: 'own-draft', status: 'DRAFT' },
+        { ...otherListing, id: 'active', title: 'Active match', status: 'ACTIVE' },
+        { ...otherListing, id: 'sold', title: 'Sold match', status: 'SOLD' },
+        { ...otherListing, id: 'draft', title: 'Draft match', status: 'DRAFT' },
+        { ...otherListing, id: 'moderation', title: 'Moderation match', status: 'MODERATION' },
+        { ...otherListing, id: 'rejected', title: 'Rejected match', status: 'REJECTED' },
+        { ...otherListing, id: 'expired', title: 'Expired match', status: 'EXPIRED' },
+        { ...ownListing, id: 'own-draft', title: 'Own draft match', status: 'DRAFT' },
       ];
-      const matches = listings.map((listing) => ({ id: listing.id, listing }));
-      const query = async (args: {
-        include: { matches: { where?: Record<string, unknown> } };
-      }) =>
-        projectRow(
-          {
-            ...buyingAgent,
-            matches: matches.filter((match) => matchesWhere(match, args.include.matches.where)),
-          },
-          args,
-        );
-      mockDb.buyingAgent.findMany.mockImplementation(async (args) => [await query(args)]);
-      mockDb.buyingAgent.findFirst.mockImplementation(query);
+      const agentWithMatches = {
+        ...buyingAgent,
+        matches: listings.map((listing) => ({
+          id: listing.id,
+          listingId: listing.id,
+          dealScore: 87,
+          listing,
+        })),
+      };
+      mockDb.buyingAgent.findMany.mockImplementation(allRowsMatching([agentWithMatches]));
+      mockDb.buyingAgent.findFirst.mockImplementation(rowsMatching([agentWithMatches]));
 
       const { status, body, data } = await trpcQuery(
         path,
@@ -804,8 +802,8 @@ describe('listings in agent views over /api/trpc', () => {
         'sold',
         'own-draft',
       ]);
-      for (const id of ['draft', 'moderation', 'rejected', 'expired']) {
-        expect(body).not.toContain(`"id":"${id}"`);
+      for (const title of ['Draft match', 'Moderation match', 'Rejected match', 'Expired match']) {
+        expect(body).not.toContain(title);
       }
     },
   );
