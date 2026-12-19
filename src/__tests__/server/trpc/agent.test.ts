@@ -6,7 +6,7 @@ import { mockDb } from '@/__tests__/setup';
 import { auth } from '@/lib/auth';
 import { GET as trpcGet, POST as trpcPost } from '@/app/api/trpc/[trpc]/route';
 import { getSellerOffers } from '@/server/services/agent-selling';
-import { allRowsMatching, rowsMatching } from '@/__tests__/prisma-fake';
+import { allRowsMatching, matchesWhere, projectRow, rowsMatching } from '@/__tests__/prisma-fake';
 import { queryOverHttp as trpcQuery, sessionFor as signedIn } from '@/__tests__/trpc-http';
 
 vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
@@ -764,6 +764,51 @@ describe('listings in agent views over /api/trpc', () => {
       images: [expect.objectContaining({ url: otherListing.images[0].url })],
     });
   });
+
+  it.each(['agent.myAgents', 'agent.getById'])(
+    'returns only visible matched listings through %s',
+    async (path) => {
+      const listings = [
+        { ...otherListing, id: 'active', status: 'ACTIVE' },
+        { ...otherListing, id: 'sold', status: 'SOLD' },
+        { ...otherListing, id: 'draft', status: 'DRAFT' },
+        { ...otherListing, id: 'moderation', status: 'MODERATION' },
+        { ...otherListing, id: 'rejected', status: 'REJECTED' },
+        { ...otherListing, id: 'expired', status: 'EXPIRED' },
+        { ...ownListing, id: 'own-draft', status: 'DRAFT' },
+      ];
+      const matches = listings.map((listing) => ({ id: listing.id, listing }));
+      const query = async (args: {
+        include: { matches: { where?: Record<string, unknown> } };
+      }) =>
+        projectRow(
+          {
+            ...buyingAgent,
+            matches: matches.filter((match) => matchesWhere(match, args.include.matches.where)),
+          },
+          args,
+        );
+      mockDb.buyingAgent.findMany.mockImplementation(async (args) => [await query(args)]);
+      mockDb.buyingAgent.findFirst.mockImplementation(query);
+
+      const { status, body, data } = await trpcQuery(
+        path,
+        path === 'agent.getById' ? { id: buyingAgent.id } : undefined,
+      );
+
+      expect(status).toBe(200);
+      const returnedMatches =
+        path === 'agent.myAgents' ? data.buyingAgents[0].matches : data.agent.matches;
+      expect(returnedMatches.map(({ id }: { id: string }) => id)).toEqual([
+        'active',
+        'sold',
+        'own-draft',
+      ]);
+      for (const id of ['draft', 'moderation', 'rejected', 'expired']) {
+        expect(body).not.toContain(`"id":"${id}"`);
+      }
+    },
+  );
 
   it('still sends the seller their own listing in full with their selling agent', async () => {
     const { status, data } = await trpcQuery('agent.myAgents');
