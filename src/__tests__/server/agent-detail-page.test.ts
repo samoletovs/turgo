@@ -7,13 +7,17 @@ vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
 vi.mock('@/i18n/navigation', () => ({ Link: () => null }));
 
 import AgentDetailPage from '@/app/[locale]/dashboard/agents/[id]/page';
+import AgentsPage from '@/app/[locale]/agents/page';
+import AgentsListPage from '@/app/[locale]/dashboard/agents/page';
 import { auth } from '@/lib/auth';
 
-describe('buying agent detail page', () => {
+describe('buying agent pages', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(auth).mockResolvedValue(sessionFor('buyer-1'));
     mockDb.sellingAgent.findUnique.mockResolvedValue(null);
+    mockDb.sellingAgent.findMany.mockResolvedValue([]);
+    mockDb.buyingAgent.findMany.mockResolvedValue([]);
     mockDb.buyingAgent.findUnique.mockResolvedValue({
       id: 'agent-1',
       userId: 'buyer-1',
@@ -26,10 +30,15 @@ describe('buying agent detail page', () => {
     });
   });
 
-  it('queries only matches with listings visible to the buyer', async () => {
-    await AgentDetailPage({ params: Promise.resolve({ locale: 'en', id: 'agent-1' }) });
+  it.each([
+    ['detail', () => AgentDetailPage({ params: Promise.resolve({ locale: 'en', id: 'agent-1' }) })],
+    ['agents', () => AgentsPage({ params: Promise.resolve({ locale: 'en' }) })],
+    ['dashboard agents', () => AgentsListPage({ params: Promise.resolve({ locale: 'en' }) })],
+  ])('queries only matches with listings visible to the buyer on %s', async (page, render) => {
+    await render();
 
-    const where = mockDb.buyingAgent.findUnique.mock.calls[0][0].include.matches.where;
+    const query = page === 'detail' ? mockDb.buyingAgent.findUnique : mockDb.buyingAgent.findMany;
+    const where = query.mock.calls[0][0].include.matches.where;
     expect(where).toBeDefined();
     const matches = [
       { listing: { id: 'active', userId: 'seller-1', status: 'ACTIVE' } },
