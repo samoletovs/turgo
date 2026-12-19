@@ -765,6 +765,49 @@ describe('listings in agent views over /api/trpc', () => {
     });
   });
 
+  it.each(['agent.myAgents', 'agent.getById'])(
+    'returns only visible matched listings through %s',
+    async (path) => {
+      const listings = [
+        { ...otherListing, id: 'active', title: 'Active match', status: 'ACTIVE' },
+        { ...otherListing, id: 'sold', title: 'Sold match', status: 'SOLD' },
+        { ...otherListing, id: 'draft', title: 'Draft match', status: 'DRAFT' },
+        { ...otherListing, id: 'moderation', title: 'Moderation match', status: 'MODERATION' },
+        { ...otherListing, id: 'rejected', title: 'Rejected match', status: 'REJECTED' },
+        { ...otherListing, id: 'expired', title: 'Expired match', status: 'EXPIRED' },
+        { ...ownListing, id: 'own-draft', title: 'Own draft match', status: 'DRAFT' },
+      ];
+      const agentWithMatches = {
+        ...buyingAgent,
+        matches: listings.map((listing) => ({
+          id: listing.id,
+          listingId: listing.id,
+          dealScore: 87,
+          listing,
+        })),
+      };
+      mockDb.buyingAgent.findMany.mockImplementation(allRowsMatching([agentWithMatches]));
+      mockDb.buyingAgent.findFirst.mockImplementation(rowsMatching([agentWithMatches]));
+
+      const { status, body, data } = await trpcQuery(
+        path,
+        path === 'agent.getById' ? { id: buyingAgent.id } : undefined,
+      );
+
+      expect(status).toBe(200);
+      const returnedMatches =
+        path === 'agent.myAgents' ? data.buyingAgents[0].matches : data.agent.matches;
+      expect(returnedMatches.map(({ id }: { id: string }) => id)).toEqual([
+        'active',
+        'sold',
+        'own-draft',
+      ]);
+      for (const title of ['Draft match', 'Moderation match', 'Rejected match', 'Expired match']) {
+        expect(body).not.toContain(title);
+      }
+    },
+  );
+
   it('still sends the seller their own listing in full with their selling agent', async () => {
     const { status, data } = await trpcQuery('agent.myAgents');
 
