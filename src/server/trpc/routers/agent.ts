@@ -13,7 +13,11 @@ import {
   updateAgentStatusSchema,
 } from '@/lib/validators';
 import { RATE_LIMITS } from '@/lib/constants';
-import { isPublicListingStatus, publicListingFields } from '@/server/services/listing-view';
+import {
+  isPublicListingStatus,
+  publicListingFields,
+  visibleListingWhere,
+} from '@/server/services/listing-view';
 
 /**
  * The caller's selling agents, whose listing they get in full. Before `createSelling`
@@ -273,6 +277,7 @@ export const agentRouter = createTRPCRouter({
         where: { userId },
         include: {
           matches: {
+            where: { listing: visibleListingWhere(userId) },
             orderBy: { dealScore: 'desc' },
             take: 5,
             // Matches come from public search, so send only the public listing fields.
@@ -315,6 +320,7 @@ export const agentRouter = createTRPCRouter({
         where: { id: input.id, userId },
         include: {
           matches: {
+            where: { listing: visibleListingWhere(userId) },
             orderBy: { dealScore: 'desc' },
             include: {
               // Matches come from public search, so send only the public listing fields.
