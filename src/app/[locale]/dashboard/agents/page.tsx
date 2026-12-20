@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { auth } from '@/lib/auth';
 import { db } from '@/server/db';
+import { visibleListingWhere } from '@/server/services/listing-view';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -59,6 +60,7 @@ export default async function AgentsListPage({ params }: AgentsListPageProps) {
       orderBy: { createdAt: 'desc' },
       include: {
         matches: {
+          where: { listing: visibleListingWhere(userId!) },
           orderBy: { createdAt: 'desc' },
           take: 3,
           include: {
