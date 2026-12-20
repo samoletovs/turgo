@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockDb } from '@/__tests__/setup';
 import { allRowsMatching, rowsMatching } from '@/__tests__/prisma-fake';
 import { sessionFor } from '@/__tests__/trpc-http';
+import { visibleListingWhere } from '@/server/services/listing-view';
 
 vi.mock('@/lib/auth', () => ({ auth: vi.fn() }));
 vi.mock('@/i18n/navigation', () => ({ Link: () => null }));
@@ -72,6 +73,10 @@ describe('buying agent pages', () => {
 
     const query = page === 'detail' ? mockDb.buyingAgent.findUnique : mockDb.buyingAgent.findMany;
     expect(query).toHaveBeenCalledOnce();
+    // The query itself must carry the visibility rule; the fake then applies it.
+    expect(query.mock.calls[0][0].include.matches.where).toEqual({
+      listing: visibleListingWhere('buyer-1'),
+    });
     expect(query.mock.results[0].value).toBeDefined();
     const returnedAgent =
       page === 'detail'
