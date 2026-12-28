@@ -5,6 +5,7 @@
 
 import { Queue, Worker, type Job, type ConnectionOptions } from 'bullmq';
 import IORedis from 'ioredis';
+import { createHash } from 'node:crypto';
 import { registerAllWorkers } from './agent-workers';
 import { REDIS_URL } from '@/lib/redis';
 
@@ -67,20 +68,29 @@ export async function scheduleRecurring(
   pattern: string, // CRON pattern
 ) {
   const queue = getQueue(queueName);
-  return queue.add(jobName, data, {
-    repeat: { pattern },
-    attempts: 3,
-    backoff: { type: 'exponential', delay: 5000 },
-  });
+  // Match BullMQ v5's repeat key so upsert replaces the existing schedule.
+  const schedulerId = createHash('md5').update(`${jobName}::::${pattern}`).digest('hex');
+  return queue.upsertJobScheduler(
+    schedulerId,
+    { pattern },
+    {
+      name: jobName,
+      data,
+      opts: {
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 5000 },
+      },
+    },
+  );
 }
 
 /** Remove all recurring jobs for an agent */
 export async function removeRecurringJobs(queueName: string, agentId: string) {
   const queue = getQueue(queueName);
-  const repeatableJobs = await queue.getRepeatableJobs();
+  const repeatableJobs = await queue.getJobSchedulers();
   for (const job of repeatableJobs) {
     if (job.name.includes(agentId)) {
-      await queue.removeRepeatableByKey(job.key);
+      await queue.removeJobScheduler(job.key);
     }
   }
 }
@@ -167,10 +177,7 @@ export async function transitionAgent(
 export async function initializeOrchestrator() {
   console.log('[Agent Orchestrator] Initializing...');
 
-  // 1. Register all BullMQ workers (processors)
-  registerAllWorkers();
-
-  // 2. Schedule recurring jobs
+  // 1. Schedule recurring jobs
 
   // Selling agent price adjustments every 2 hours
   await scheduleRecurring('selling-agents', 'selling-agent-price-adjust', {}, '0 */2 * * *');
@@ -186,6 +193,9 @@ export async function initializeOrchestrator() {
     const cron = process.env.SSLV_SCRAPER_CRON || '0 3 * * *';
     await scheduleRecurring('scraper', 'scraper-sslv', {}, cron);
   }
+
+  // 2. Register all BullMQ workers (processors)
+  registerAllWorkers();
 
   console.log('[Agent Orchestrator] Initialized — workers registered, CRON jobs scheduled');
 }
