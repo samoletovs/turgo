@@ -2,8 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Mock BullMQ with classes (needed for `new Queue(...)` / `new Worker(...)`)
 const mockQueueAdd = vi.fn().mockResolvedValue({ id: 'job-1' });
-const mockGetRepeatableJobs = vi.fn().mockResolvedValue([]);
-const mockRemoveRepeatableByKey = vi.fn().mockResolvedValue(undefined);
+const mockUpsertJobScheduler = vi.fn().mockResolvedValue({ id: 'job-1' });
+const mockGetJobSchedulers = vi.fn().mockResolvedValue([]);
+const mockRemoveJobScheduler = vi.fn().mockResolvedValue(undefined);
 const mockQueueClose = vi.fn().mockResolvedValue(undefined);
 const mockWorkerClose = vi.fn().mockResolvedValue(undefined);
 const mockWorkerOn = vi.fn();
@@ -11,8 +12,9 @@ const mockWorkerOn = vi.fn();
 vi.mock('bullmq', () => ({
   Queue: class MockQueue {
     add = mockQueueAdd;
-    getRepeatableJobs = mockGetRepeatableJobs;
-    removeRepeatableByKey = mockRemoveRepeatableByKey;
+    upsertJobScheduler = mockUpsertJobScheduler;
+    getJobSchedulers = mockGetJobSchedulers;
+    removeJobScheduler = mockRemoveJobScheduler;
     close = mockQueueClose;
   },
   Worker: class MockWorker {
@@ -134,37 +136,37 @@ describe('transitionAgent', () => {
   });
 
   it('removes recurring jobs when transitioning to PAUSED', async () => {
-    mockGetRepeatableJobs.mockResolvedValue([
+    mockGetJobSchedulers.mockResolvedValue([
       { name: 'agent-1-price-adjust', key: 'key-1' },
       { name: 'other-agent-2', key: 'key-2' },
     ]);
 
     await transitionAgent('ACTIVE', 'PAUSED', 'agent-1', 'selling-agents');
 
-    expect(mockRemoveRepeatableByKey).toHaveBeenCalledWith('key-1');
-    expect(mockRemoveRepeatableByKey).not.toHaveBeenCalledWith('key-2');
+    expect(mockRemoveJobScheduler).toHaveBeenCalledWith('key-1');
+    expect(mockRemoveJobScheduler).not.toHaveBeenCalledWith('key-2');
   });
 
   it('removes recurring jobs when transitioning to CANCELLED', async () => {
-    mockGetRepeatableJobs.mockResolvedValue([{ name: 'agent-1-job', key: 'key-1' }]);
+    mockGetJobSchedulers.mockResolvedValue([{ name: 'agent-1-job', key: 'key-1' }]);
 
     await transitionAgent('ACTIVE', 'CANCELLED', 'agent-1', 'selling-agents');
 
-    expect(mockRemoveRepeatableByKey).toHaveBeenCalledWith('key-1');
+    expect(mockRemoveJobScheduler).toHaveBeenCalledWith('key-1');
   });
 
   it('removes recurring jobs when transitioning to COMPLETED', async () => {
-    mockGetRepeatableJobs.mockResolvedValue([{ name: 'agent-1-summary', key: 'key-1' }]);
+    mockGetJobSchedulers.mockResolvedValue([{ name: 'agent-1-summary', key: 'key-1' }]);
 
     await transitionAgent('ACTIVE', 'COMPLETED', 'agent-1', 'selling-agents');
 
-    expect(mockRemoveRepeatableByKey).toHaveBeenCalledWith('key-1');
+    expect(mockRemoveJobScheduler).toHaveBeenCalledWith('key-1');
   });
 
   it('does not remove jobs when transitioning to ACTIVE (resume)', async () => {
     await transitionAgent('PAUSED', 'ACTIVE', 'agent-1', 'selling-agents');
 
-    expect(mockGetRepeatableJobs).not.toHaveBeenCalled();
+    expect(mockGetJobSchedulers).not.toHaveBeenCalled();
   });
 });
 
@@ -215,13 +217,14 @@ describe('scheduleRecurring', () => {
   it('adds a recurring job with CRON pattern', async () => {
     await scheduleRecurring('selling-agents', 'selling-agent-daily-summary', {}, '0 8 * * *');
 
-    expect(mockQueueAdd).toHaveBeenCalledWith(
-      'selling-agent-daily-summary',
-      {},
-      expect.objectContaining({
-        repeat: { pattern: '0 8 * * *' },
-        attempts: 3,
-      }),
+    expect(mockUpsertJobScheduler).toHaveBeenCalledWith(
+      'e2fca1e046ba6806f4e8ed13195107a2',
+      { pattern: '0 8 * * *' },
+      {
+        name: 'selling-agent-daily-summary',
+        data: {},
+        opts: { attempts: 3, backoff: { type: 'exponential', delay: 5000 } },
+      },
     );
   });
 });
@@ -231,7 +234,7 @@ describe('scheduleRecurring', () => {
 // ──────────────────────────────────────────────────────────────
 describe('removeRecurringJobs', () => {
   it('removes only jobs matching the agentId', async () => {
-    mockGetRepeatableJobs.mockResolvedValue([
+    mockGetJobSchedulers.mockResolvedValue([
       { name: 'agent-123-price-adjust', key: 'k1' },
       { name: 'agent-456-price-adjust', key: 'k2' },
       { name: 'agent-123-daily-summary', key: 'k3' },
@@ -239,18 +242,18 @@ describe('removeRecurringJobs', () => {
 
     await removeRecurringJobs('selling-agents', 'agent-123');
 
-    expect(mockRemoveRepeatableByKey).toHaveBeenCalledTimes(2);
-    expect(mockRemoveRepeatableByKey).toHaveBeenCalledWith('k1');
-    expect(mockRemoveRepeatableByKey).toHaveBeenCalledWith('k3');
-    expect(mockRemoveRepeatableByKey).not.toHaveBeenCalledWith('k2');
+    expect(mockRemoveJobScheduler).toHaveBeenCalledTimes(2);
+    expect(mockRemoveJobScheduler).toHaveBeenCalledWith('k1');
+    expect(mockRemoveJobScheduler).toHaveBeenCalledWith('k3');
+    expect(mockRemoveJobScheduler).not.toHaveBeenCalledWith('k2');
   });
 
   it('does nothing when no matching jobs found', async () => {
-    mockGetRepeatableJobs.mockResolvedValue([{ name: 'other-agent', key: 'k1' }]);
+    mockGetJobSchedulers.mockResolvedValue([{ name: 'other-agent', key: 'k1' }]);
 
     await removeRecurringJobs('selling-agents', 'my-agent');
 
-    expect(mockRemoveRepeatableByKey).not.toHaveBeenCalled();
+    expect(mockRemoveJobScheduler).not.toHaveBeenCalled();
   });
 });
 
